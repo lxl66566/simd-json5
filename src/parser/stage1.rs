@@ -34,6 +34,7 @@
 
 use memchr::{memchr, memchr2};
 
+use super::number::is_num_start;
 use crate::{Error, Result};
 
 /// A clean string recorded by stage 1 (see the module contract): the string
@@ -131,6 +132,19 @@ pub(crate) fn scan_scalar(
     Ok(())
 }
 
+/// High bit of every byte lane, the flag position of the SWAR tests below.
+const HI: u64 = 0x8080_8080_8080_8080;
+
+/// Per-byte `== c` flag for the SWAR scan: the high bit of lane `b` is set
+/// exactly when `b == c`. The caller guarantees every byte is ASCII, so the
+/// per-lane `+ 0x7F` stays below `0x100` and lanes never carry into each
+/// other.
+#[inline]
+const fn swar_eq(w: u64, c: u8) -> u64 {
+    let diff = w ^ ((c as u64) * 0x0101_0101_0101_0101);
+    !((diff + 0x7f7f_7f7f_7f7f_7f7f) & HI)
+}
+
 /// End of the bare token starting at `start`: the first position whose byte is
 /// not a token byte. Unicode whitespace terminates a token; other non-ASCII
 /// sequences continue it. Malformed UTF-8 also terminates (the caller reports
@@ -138,6 +152,47 @@ pub(crate) fn scan_scalar(
 #[must_use]
 pub(crate) fn token_end(bytes: &[u8], start: usize) -> usize {
     let mut i = start;
+    // SWAR fast path for decimal-number tokens, the dominant bare tokens on
+    // number-heavy inputs. Each 8-byte word flags its lanes as
+    // "decimal-number byte" (`0-9`, `e`, `E`, `+`, `-`, `.` — all token
+    // bytes) with a few per-lane adds; a word whose lanes all pass advances
+    // whole, and the first lane that fails falls through to the scalar loop,
+    // which owns every other token byte and all high-bit rules. The flags
+    // accept only true token bytes, so the scalar loop re-decides the failing
+    // byte and the result is identical to the scalar scan.
+    //
+    // The digit test runs first: pure-digit words (the common interior of
+    // long integers) advance on five per-lane adds, and a word that fails it
+    // only pays for the remaining flags (`e`/`E`, `+`, `-`, `.`) when the
+    // digits do not already explain the failure.
+    if i + 8 <= bytes.len() && is_num_start(bytes[i]) {
+        while i + 8 <= bytes.len() {
+            // SAFETY: the loop condition keeps `i + 8 <= bytes.len()`, so the
+            // 8-byte unaligned load is inside `bytes`.
+            let w = unsafe { bytes.as_ptr().add(i).cast::<u64>().read_unaligned() };
+            if w & HI != 0 {
+                // A non-ASCII byte: the scalar loop classifies the code point.
+                break;
+            }
+            // Lane flags (high bit set = lane passes):
+            //   digits `0x30..=0x39` via `>= 0x30` and not `>= 0x3A`, where
+            //   `+ (0x80 - bound)` sets the high bit exactly when the lane is
+            //   at least `bound` (all lanes are ASCII, so no lane overflows
+            //   into its neighbor);
+            let digit = (w + 0x5050_5050_5050_5050) & HI & !((w + 0x4646_4646_4646_4646) & HI);
+            if digit != HI {
+                //   `e`/`E`: folding with `| 0x20` maps both to `0x65` and
+                //   nothing else to it;
+                let exp = swar_eq(w | 0x2020_2020_2020_2020, b'e');
+                let m = (digit | exp | swar_eq(w, b'+') | swar_eq(w, b'-') | swar_eq(w, b'.')) & HI;
+                if m != HI {
+                    i += (!m & HI).trailing_zeros() as usize / 8;
+                    break;
+                }
+            }
+            i += 8;
+        }
+    }
     while i < bytes.len() {
         // SAFETY: `i < bytes.len()` is the loop condition; `i` only advances
         // by whole classified steps (1 for ASCII, a decoded sequence length
@@ -572,5 +627,120 @@ mod tests {
         assert_eq!(idx(src), vec![
             0, 2, 3, 5, 6, 21, 24, 26, 27, 28, 30, 31, 32, 34
         ]);
+    }
+
+    /// Scalar reference for [`token_end`] (the definition the SWAR number
+    /// fast path must reproduce): advance one whole byte or decoded sequence
+    /// at a time.
+    fn scalar_token_end(bytes: &[u8], start: usize) -> usize {
+        let mut i = start;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b < 0x80 {
+                if CLASSES[b as usize] & class::TOKEN == 0 {
+                    break;
+                }
+                i += 1;
+            } else {
+                match decode_seq(bytes, i) {
+                    Some((cp, len)) if !is_unicode_whitespace(cp) => i += len,
+                    _ => break,
+                }
+            }
+        }
+        i
+    }
+
+    /// Exhaustive number lengths against every terminator class: the SWAR
+    /// fast path must stop at the same byte the scalar scan stops at, around
+    /// the 8-byte word boundaries and at end of input.
+    #[test]
+    fn token_end_number_runs_at_word_boundaries() {
+        // Bytes ending the run immediately.
+        let terminating: [&[u8]; 4] = [b",", b" ", b"!", "\u{a0}".as_bytes()];
+        // Token bytes the SWAR mask does not cover (letters, `$`, `_`, `\\`,
+        // non-ASCII): the run continues through them and the following `2`,
+        // ending at the comma.
+        let continuing: [(&[u8], usize); 5] = [
+            (b"x", 1),
+            (b"$", 1),
+            (b"_", 1),
+            (b"\\", 1),
+            ("\u{e9}".as_bytes(), 2),
+        ];
+        for len in 0..=24_usize {
+            for term in &terminating {
+                let mut input = vec![b'1'; len];
+                input.extend_from_slice(term);
+                input.extend_from_slice(b"2,");
+                assert_eq!(token_end(&input, 0), len, "len {len} term {term:?}");
+            }
+            for (cont, clen) in &continuing {
+                let mut input = vec![b'1'; len];
+                input.extend_from_slice(cont);
+                input.extend_from_slice(b"2,");
+                assert_eq!(
+                    token_end(&input, 0),
+                    len + clen + 1,
+                    "len {len} continuing {cont:?}"
+                );
+            }
+            // End of input right after the run.
+            let input = vec![b'1'; len];
+            assert_eq!(token_end(&input, 0), len, "len {len} at eof");
+            // High-bit non-whitespace mid-run keeps the run going.
+            let mut input = vec![b'1'; len];
+            input.extend_from_slice("\u{e9}".as_bytes());
+            assert_eq!(token_end(&input, 0), len + 2, "len {len} high-bit tail");
+        }
+    }
+
+    /// Randomized differential over mixed byte runs: every start position of
+    /// every input must agree with the scalar reference, so the SWAR fast
+    /// path's pessimistic mask and its scalar fallback cover the same inputs.
+    #[test]
+    fn token_end_matches_scalar_reference() {
+        let pieces: [&[u8]; 16] = [
+            b"1",
+            b"0",
+            b"23",
+            b"7",
+            b"e",
+            b"E",
+            b"+",
+            b"-",
+            b".",
+            b"x",
+            b"ab",
+            b"$",
+            b"_",
+            b"\\",
+            b",",
+            "\u{a0}".as_bytes(),
+        ];
+        // Deterministic LCG: the corpus must be reproducible from the seed.
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize
+        };
+        for _ in 0..2000 {
+            let n = next() % 32;
+            let mut input = Vec::new();
+            for _ in 0..=n {
+                input.extend_from_slice(pieces[next() % pieces.len()]);
+            }
+            input.extend_from_slice("\u{e9}\u{2028}\u{65e5}".as_bytes());
+            for start in 0..=input.len() {
+                assert_eq!(
+                    token_end(&input, start),
+                    scalar_token_end(&input, start),
+                    "input {:?} start {start}",
+                    String::from_utf8_lossy(&input)
+                );
+            }
+        }
     }
 }

@@ -176,9 +176,11 @@ pub(crate) fn parse_num_f32(token: &[u8], offset: usize) -> Result<NumF32> {
 
 /// Direct f32 evaluation of a grammar-validated token whose [`parse_num`]
 /// value is `f64_value`. fast_float2 accepts every decimal spelling of the
-/// grammar (elided forms, signs, the `Infinity`/`NaN` keywords); only hex
-/// literals overflow into `Num::F64`, and those narrow their f64 value —
-/// hex has no decimal spelling to re-round.
+/// grammar (elided forms, signs, the `Infinity`/`NaN` keywords — pinned by
+/// the `f32_fast_float_accepts_every_decimal_spelling` and
+/// `f32_entry_matches_std_rounding` tests); only hex literals overflow into
+/// `Num::F64`, and those narrow their f64 value — hex has no decimal
+/// spelling to re-round.
 #[allow(
     clippy::cast_precision_loss, // f64 -> f32 narrowing is the intent for hex overflow
     clippy::cast_possible_truncation
@@ -1016,6 +1018,106 @@ mod tests {
                 parse_num(t.as_bytes(), 0).unwrap_err(),
                 "token {t:?}"
             );
+        }
+    }
+
+    /// Every decimal spelling shape that reaches `f32_value` through
+    /// `Num::F64`: elided digits, signs, leading zeros, long mantissas,
+    /// saturated and padded exponents, subnormals, and integer runs that
+    /// overflow the 64-bit variants.
+    fn f32_decimal_spellings() -> &'static [&'static str] {
+        &[
+            "5.",
+            ".5",
+            ".5e3",
+            "+.5",
+            "-.5",
+            "+5.",
+            "-5.",
+            "1.e3",
+            ".5e+3",
+            "1.5",
+            "-1.5",
+            "+1.5",
+            "0.1",
+            "007.500",
+            "1e3",
+            "1E3",
+            "1e+3",
+            "1e-3",
+            "-5e-3",
+            "+5e+3",
+            "1e400",
+            "-1e400",
+            "1e-400",
+            "1e99999999999999999999",
+            "-1.5e-99999999999999999999",
+            "1e00000000000000000005",
+            "1.5e00000000000000000005",
+            "1.23456789012345678901234567890123456789",
+            "9007199254740993.0",
+            "1.0000000596046448",
+            "18446744073709551616",
+            "-9223372036854775809",
+            "99999999999999999999999999999999999999999999",
+            "5e-324",
+            "1e-45",
+            "1.4e-45",
+            "0.000000000000000000000000000000000000000000001",
+        ]
+    }
+
+    /// The f32 single-rounding premise of [`f32_value`]: fast_float2 must
+    /// accept every grammar spelling routed to it as a decimal or keyword.
+    /// A rejection would silently take the `unwrap_or` fallback, whose
+    /// decimal -> f64 -> f32 double rounding differs by 1 ULP on f32 tie
+    /// boundaries — it would have to be handled by explicit normalization
+    /// instead. Hex literals past the 64-bit variants are the one expected
+    /// rejection: they narrow their exact f64 value by design (hex has no
+    /// decimal spelling to re-round).
+    #[test]
+    fn f32_fast_float_accepts_every_decimal_spelling() {
+        let f32_routes = |t: &str| matches!(parse_num_f32(t.as_bytes(), 0), Ok(NumF32::F32(_)));
+        for t in f32_decimal_spellings() {
+            assert!(
+                fast_float2::parse::<f32, _>(t.as_bytes()).is_ok(),
+                "token {t:?}"
+            );
+            assert!(f32_routes(t), "token {t:?} does not reach f32_value");
+        }
+        for t in ["Infinity", "+Infinity", "-Infinity", "NaN", "+NaN", "-NaN"] {
+            assert!(
+                fast_float2::parse::<f32, _>(t.as_bytes()).is_ok(),
+                "token {t:?}"
+            );
+            assert!(f32_routes(t), "token {t:?} does not reach f32_value");
+        }
+        for t in [
+            "0x10000000000000000",
+            "-0x8000000000000001",
+            "+0x1FFFFFFFFFFFFFFFF",
+        ] {
+            assert!(
+                fast_float2::parse::<f32, _>(t.as_bytes()).is_err(),
+                "token {t:?}"
+            );
+            assert!(f32_routes(t), "token {t:?} does not reach f32_value");
+        }
+    }
+
+    /// Value differential against std's correctly rounded f32 parse: the
+    /// direct f32 evaluation must agree for every spelling shape, which is
+    /// what catches a fast_float2 regression that would otherwise surface
+    /// as silent double rounding.
+    #[test]
+    #[allow(clippy::float_cmp)] // exactness against std parsing is the point
+    fn f32_entry_matches_std_rounding() {
+        for t in f32_decimal_spellings() {
+            let expect: f32 = t.parse().unwrap();
+            match parse_num_f32(t.as_bytes(), 0).unwrap() {
+                NumF32::F32(got) => assert_eq!(got, expect, "token {t:?}"),
+                other => panic!("token {t:?} parsed as {other:?}"),
+            }
         }
     }
 
