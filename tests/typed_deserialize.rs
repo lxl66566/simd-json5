@@ -8,7 +8,7 @@ use std::{
 };
 
 use serde::Deserialize;
-use simd_json5::{Error, Value, de, from_str, typed};
+use simd_json5::{Error, Map, Str, Value, de, from_str, typed};
 
 #[derive(Deserialize, PartialEq, Debug)]
 struct Inner {
@@ -880,4 +880,40 @@ fn flattened_struct_field() {
         matches!(&err, Error::Syntax { message, .. } if message.contains("missing field `name`")),
         "{err:?}"
     );
+}
+
+/// `Map` (the `Value::Object` payload) deserializes with `Value::Object`'s
+/// semantics: DOM values, JavaScript duplicate-key handling (first position,
+/// last value), borrowed keys when unescaping is unnecessary. Its serde impls
+/// come from indexmap's `serde` feature.
+#[test]
+fn map_deserializes_like_object_payload() {
+    let m: Map = de::from_str("{ a: 1, b: [2,], a: 3, }").unwrap();
+    let keys: Vec<_> = m.keys().map(Str::as_str).collect();
+    assert_eq!(keys, ["a", "b"]);
+    assert_eq!(m.get("a"), Some(&Value::U64(3)));
+
+    let Value::Object(dom) = from_str("{ a: 1, b: [2,], a: 3, }").unwrap() else {
+        panic!("not an object");
+    };
+    assert!(m.iter().eq(dom.iter()));
+
+    // Escape-free keys borrow from the input; escaped keys own their text.
+    let clean: Map = de::from_str("{ plain: 1 }").unwrap();
+    assert!(matches!(clean.keys().next(), Some(Str::Static("plain"))));
+    let dirty: Map = de::from_str(r#"{ "a\nb": 'x\'y' }"#).unwrap();
+    assert!(matches!(dirty.keys().next(), Some(Str::Dynamic(_))));
+    assert_eq!(dirty.get("a\nb"), Some(&Value::Str(Str::Static("x'y"))));
+
+    // The typed facade takes the same path.
+    let via_typed: Map = typed::from_str("{ a: 1 }").unwrap();
+    assert_eq!(via_typed.get("a"), Some(&Value::U64(1)));
+
+    // Non-object documents are located type errors.
+    let err = de::from_str::<Map>("[1]").unwrap_err();
+    assert!(matches!(&err, Error::Syntax { message, offset: 0, .. }
+            if message.contains("invalid type: sequence")));
+    let err = de::from_str::<Map>("42").unwrap_err();
+    assert!(matches!(&err, Error::Syntax { message, offset: 2, .. }
+            if message.contains("invalid type: integer `42`")));
 }

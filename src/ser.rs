@@ -1401,8 +1401,6 @@ pub(crate) mod serde_impls {
         where
             S: serde::Serializer,
         {
-            use serde::ser::SerializeMap as _;
-
             match self {
                 Value::Null => serializer.serialize_unit(),
                 Value::Bool(b) => serializer.serialize_bool(*b),
@@ -1411,13 +1409,7 @@ pub(crate) mod serde_impls {
                 Value::F64(n) => serializer.serialize_f64(*n),
                 Value::Str(s) => serializer.serialize_str(s.as_str()),
                 Value::Array(items) => items.serialize(serializer),
-                Value::Object(members) => {
-                    let mut map = serializer.serialize_map(Some(members.len()))?;
-                    for (key, value) in members {
-                        map.serialize_entry(key.as_str(), value)?;
-                    }
-                    map.end()
-                },
+                Value::Object(members) => members.serialize(serializer),
             }
         }
     }

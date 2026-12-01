@@ -144,6 +144,36 @@ fn dom() -> Value<'static> {
     ])
 }
 
+/// `Map` serializes with the identical representation as the same members
+/// in `Value::Object` — its serde impl comes from indexmap's `serde` feature.
+#[test]
+fn map_serializes_like_object_payload() {
+    let members = dom_object();
+    let object = Value::Object(members.clone());
+    assert_eq!(
+        typed::to_string(&members).unwrap(),
+        r#"{"z":26,"a":-0.5,"s":"esc\"aped"}"#
+    );
+    assert_eq!(
+        typed::to_string(&members).unwrap(),
+        typed::to_string(&object).unwrap()
+    );
+    assert_eq!(
+        typed::to_string_pretty(&members).unwrap(),
+        typed::to_string_pretty(&object).unwrap()
+    );
+    // serde_json routes it the same way.
+    assert_eq!(
+        serde_json::to_string(&members).unwrap(),
+        serde_json::to_string(&object).unwrap()
+    );
+
+    // Parse -> serialize -> parse reaches the same map.
+    let text = typed::to_string(&members).unwrap();
+    let re: Map = typed::from_str(&text).unwrap();
+    assert!(members.iter().eq(re.iter()));
+}
+
 #[test]
 fn dom_through_serde_equals_direct_serializer() {
     let value = dom();

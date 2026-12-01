@@ -14,6 +14,10 @@ use indexmap::IndexMap;
 /// Duplicate keys keep the position of the first occurrence and the value of
 /// the last. Insertion order governs iteration and serialization; equality
 /// compares member sets and ignores order.
+///
+/// `Serialize` and `Deserialize` come from indexmap's own impls (its `serde`
+/// feature, enabled together with this crate's `serde` feature): the orphan
+/// rule forbids defining them locally for an alias of a foreign generic type.
 pub type Map<'a> = IndexMap<Str<'a>, Value<'a>>;
 
 /// Maximum container nesting accepted by the parser. Bounds stack usage of
