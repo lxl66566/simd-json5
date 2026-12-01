@@ -588,9 +588,9 @@ impl<'a, 'de> Deserializer<'a, 'de> {
         }
     }
 
-    /// Validate and skip the rest of an array a visitor stopped consuming,
-    /// then consume the closing `]`. A fully drained array still leaves the
-    /// `]` at the cursor for this method.
+    /// Validate and skip the rest of an array a visitor stopped consuming or
+    /// `skip_value` skipped, then consume the closing `]`. A fully drained
+    /// array still leaves the `]` at the cursor for this method.
     fn finish_seq(&mut self, started: bool) -> Result<()> {
         let mut started = started;
         loop {
@@ -603,8 +603,8 @@ impl<'a, 'de> Deserializer<'a, 'de> {
         }
     }
 
-    /// Validate and skip the rest of an object a visitor stopped consuming,
-    /// then consume the closing `}`.
+    /// Validate and skip the rest of an object a visitor stopped consuming or
+    /// `skip_value` skipped, then consume the closing `}`.
     fn finish_map(&mut self, started: bool) -> Result<()> {
         let mut started = started;
         loop {
@@ -632,13 +632,13 @@ impl<'a, 'de> Deserializer<'a, 'de> {
         match b {
             b'[' => {
                 self.open_container(off)?;
-                let r = self.skip_seq_contents();
+                let r = self.finish_seq(false);
                 self.depth -= 1;
                 r
             },
             b'{' => {
                 self.open_container(off)?;
-                let r = self.skip_map_contents();
+                let r = self.finish_map(false);
                 self.depth -= 1;
                 r
             },
@@ -654,32 +654,6 @@ impl<'a, 'de> Deserializer<'a, 'de> {
                 self.bump();
                 Ok(())
             },
-        }
-    }
-
-    fn skip_seq_contents(&mut self) -> Result<()> {
-        let mut started = false;
-        loop {
-            if !self.seq_step(started)? {
-                self.bump();
-                return Ok(());
-            }
-            started = true;
-            self.skip_value(Ctx::Element)?;
-        }
-    }
-
-    fn skip_map_contents(&mut self) -> Result<()> {
-        let mut started = false;
-        loop {
-            if !self.map_step(started)? {
-                self.bump();
-                return Ok(());
-            }
-            started = true;
-            self.next_key()?;
-            self.expect_colon()?;
-            self.skip_value(Ctx::MemberValue)?;
         }
     }
 }
