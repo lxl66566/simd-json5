@@ -4,7 +4,11 @@
 pub type Result<T> = core::result::Result<T, Error>;
 
 /// Parse or serialization error. Offsets are byte positions into the input.
+///
+/// New variants may be added in any release; downstream matches must keep a
+/// wildcard arm.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     #[error("unexpected end of input at offset {offset}")]
     UnexpectedEof { offset: usize },
