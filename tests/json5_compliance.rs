@@ -158,6 +158,19 @@ fn accepted_documents() {
         // Comments.
         ("// c\n1", Value::U64(1)),
         ("1// c", Value::U64(1)),
+        // Line comments end at every ES5.1 LineTerminator: LF, CR, LS, PS.
+        ("// c\r1", Value::U64(1)),
+        ("// c\r\n1", Value::U64(1)),
+        ("// c\u{2028}1", Value::U64(1)),
+        ("// c\u{2029}1", Value::U64(1)),
+        (
+            "{a:1, // c\r\"b\":2}",
+            obj(vec![("a", Value::U64(1)), ("b", Value::U64(2))]),
+        ),
+        (
+            "{a:1, // c\u{2028}\"b\":2}",
+            obj(vec![("a", Value::U64(1)), ("b", Value::U64(2))]),
+        ),
         ("/*c*/1", Value::U64(1)),
         ("1/*c*/", Value::U64(1)),
         ("/* multi\nline */[1]", vec![Value::U64(1)].into()),
@@ -239,6 +252,10 @@ fn rejected_documents() {
         ("//", Error::UnexpectedEof { offset: 2 }),
         ("// */ 1", Error::UnexpectedEof { offset: 7 }),
         ("// /*", Error::UnexpectedEof { offset: 5 }),
+        // e2-prefixed lookalikes do not end a line comment: everything to
+        // the end of input stays comment (U+2027, U+200B).
+        ("// c\u{2027}1", Error::UnexpectedEof { offset: 8 }),
+        ("// c\u{200b}1", Error::UnexpectedEof { offset: 8 }),
         // Unknown literals.
         ("tru", syn("unknown literal", 0)),
         ("truex", syn("unknown literal", 0)),

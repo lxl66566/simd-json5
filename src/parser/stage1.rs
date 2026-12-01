@@ -279,15 +279,44 @@ pub(crate) fn skip_string_tail(
     }
 }
 
+/// Index just past the first line terminator in a line-comment body: LF,
+/// CR, or the U+2028/U+2029 sequences (`e2 80 a8` / `e2 80 a9`), or `None`
+/// when the input ends first. A bare CR ends the comment like any other
+/// terminator; in a CRLF pair the LF is then ordinary whitespace for the
+/// next scan round. Shared by the stage-1 comment skip and the SIMD path's
+/// scalar tail, keeping the two byte-for-byte identical.
+#[must_use]
+pub(crate) fn line_comment_end(body: &[u8]) -> Option<usize> {
+    // The ASCII terminators bound the LS/PS search: any sequence past them
+    // is preceded by a terminator that ends the comment first.
+    let cut = memchr2(b'\n', b'\r', body).unwrap_or(body.len());
+    let head = &body[..cut];
+    let mut j = 0;
+    while let Some(hit) = memchr(0xe2, &head[j..]) {
+        let at = j + hit;
+        // LS/PS = `e2 80 a8` / `e2 80 a9`; any other `e2` byte is comment
+        // text.
+        if head.get(at + 1) == Some(&0x80) && matches!(head.get(at + 2), Some(&(0xa8..=0xa9))) {
+            return Some(at + 3);
+        }
+        j = at + 1;
+    }
+    if cut < body.len() {
+        Some(cut + 1)
+    } else {
+        None
+    }
+}
+
 /// Position just past the comment whose `/` is at `slash`.
 pub(crate) fn skip_comment(bytes: &[u8], slash: usize) -> Result<usize> {
     match bytes.get(slash + 1) {
         Some(b'/') => {
-            // Line comment: runs to the newline (exclusive; the newline is
-            // ordinary whitespace for the next iteration), or to the end of
-            // input when there is none.
-            Ok(match memchr(b'\n', &bytes[slash + 2..]) {
-                Some(nl) => slash + 2 + nl + 1,
+            // Line comment: ends at the first line terminator (LF, CR, or
+            // the LS/PS sequences), or at the end of input when there is
+            // none.
+            Ok(match line_comment_end(&bytes[slash + 2..]) {
+                Some(past) => slash + 2 + past,
                 None => bytes.len(),
             })
         },
@@ -411,6 +440,30 @@ mod tests {
         assert_eq!(idx("/**/[1,]"), vec![4, 5, 6, 7]);
         assert_eq!(idx("[1/*c*/,2]"), vec![0, 1, 7, 8, 9]);
         assert!(build_index(b"/*/", &mut Vec::new(), &mut Vec::new()).is_err());
+    }
+
+    /// ES5.1 line comments end at every LineTerminator: LF, CR, LS, PS.
+    #[test]
+    fn line_comment_terminators() {
+        assert_eq!(idx("// c\r1"), vec![5]);
+        // In a CRLF pair the LF is ordinary whitespace for the next round.
+        assert_eq!(idx("// c\r\n1"), vec![6]);
+        assert_eq!(idx("// c\u{2028}1"), vec![7]);
+        assert_eq!(idx("// c\u{2029}1"), vec![7]);
+        // A terminator right after the opener, and mid-document.
+        assert_eq!(idx("//\r1"), vec![3]);
+        assert_eq!(idx("//\u{2028}1"), vec![5]);
+        assert_eq!(idx("a // c\rb"), vec![0, 7]);
+        // e2-prefixed lookalikes in the body never end the comment: the
+        // comment runs to the end of input.
+        assert_eq!(idx("// c\u{2027}1"), Vec::<u32>::new());
+        assert_eq!(idx("// c\u{200b}1"), Vec::<u32>::new());
+        assert_eq!(idx("// c\u{202f}1"), Vec::<u32>::new());
+        // An LF after a lookalike still ends the comment.
+        assert_eq!(idx("// c\u{2027}\n1"), vec![8]);
+        // Block comments are unaffected: CR, LS and PS stay content.
+        assert_eq!(idx("/* a\rb */1"), vec![9]);
+        assert_eq!(idx("/* a\u{2028}b */1"), vec![11]);
     }
 
     #[test]

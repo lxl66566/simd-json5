@@ -43,7 +43,8 @@ use fearless_simd::{Level, Simd, dispatch, prelude::*, u8x16};
 use memchr::memchr;
 
 use super::stage1::{
-    Span, check_input_len, decode_seq, is_unicode_whitespace, scan_scalar, skip_string_tail,
+    Span, check_input_len, decode_seq, is_unicode_whitespace, line_comment_end, scan_scalar,
+    skip_string_tail,
 };
 use crate::{Error, Result};
 
@@ -102,26 +103,10 @@ fn load16<S: Simd>(simd: S, bytes: &[u8], at: usize) -> u8x16<S> {
     u8x16::from_slice(simd, unsafe { bytes.get_unchecked(at..at + 16) })
 }
 
-/// OR of the equality masks for `byte` over the 64 bytes at `i`, loaded at
-/// the level's native width: one compare per 64 bytes on AVX-512, two on
-/// AVX2, four on 128-bit ISAs. Callers guarantee 64 readable bytes at `i`.
-#[inline(always)]
-fn eq_mask_native<S: Simd>(simd: S, bytes: &[u8], i: usize, byte: u8) -> u64 {
-    let width = <S::u8s as SimdBase<S>>::LEN;
-    let needle = <S::u8s as SimdBase<S>>::splat(simd, byte);
-    let mut acc = 0_u64;
-    let mut k = 0;
-    while k < 64 {
-        acc |= load_native(simd, bytes, i + k).simd_eq(needle).to_bitmask() << k;
-        k += width;
-    }
-    acc
-}
-
 /// Pair of equality masks for `first` and `second` over the 64 bytes at
 /// `i`: every native block is loaded once and feeds both compares, half the
-/// loads of two [`eq_mask_native`] calls. Callers guarantee 64 readable
-/// bytes at `i`.
+/// loads of two single-needle passes. Callers guarantee 64 readable bytes
+/// at `i`.
 #[inline(always)]
 fn pair_mask_native<S: Simd>(simd: S, bytes: &[u8], i: usize, first: u8, second: u8) -> (u64, u64) {
     let width = <S::u8s as SimdBase<S>>::LEN;
@@ -503,20 +488,55 @@ fn skip_comment_simd<S: Simd>(simd: S, bytes: &[u8], slash: usize) -> Result<usi
     }
 }
 
-/// Line comment: position just past the next `\n`, or the end of input.
+/// Line comment: position just past the first line terminator — LF, CR, or
+/// the U+2028/U+2029 sequences — or the end of input. Every block mirrors
+/// the scalar [`line_comment_end`], including sequences whose continuation
+/// bytes cross the block boundary.
 #[inline(always)]
 fn skip_line_simd<S: Simd>(simd: S, bytes: &[u8], from: usize) -> usize {
     let len = bytes.len();
     let mut i = from;
     while i + 64 <= len {
-        let lf = eq_mask_native(simd, bytes, i, b'\n');
-        if lf != 0 {
-            return i + lf.trailing_zeros() as usize + 1;
+        let (lf, cr, e2, x80) = quad_mask_native(simd, bytes, i, b'\n', b'\r', 0xe2, 0x80);
+        let ascii = lf | cr;
+        let ascii_min = if ascii == 0 {
+            64
+        } else {
+            ascii.trailing_zeros() as usize
+        };
+        // LS/PS = `e2 80 a8` / `e2 80 a9`. A candidate has both bytes
+        // inside the block (`x80` bit k+1 confirms the `e2` at k); its third
+        // byte is read raw because it may lie in the next block. Candidates
+        // at or past the ASCII terminator cannot win, so the loop stops
+        // there; every other `e2`/`x80` bit is ordinary comment text.
+        let mut cand = e2 & (x80 >> 1);
+        while cand != 0 {
+            let k = cand.trailing_zeros() as usize;
+            if k >= ascii_min {
+                break;
+            }
+            cand &= cand - 1;
+            if matches!(bytes.get(i + k + 2), Some(&(0xa8..=0xa9))) {
+                return i + k + 3;
+            }
+        }
+        if ascii != 0 {
+            return i + ascii_min + 1;
+        }
+        // An `e2` in the last block byte carries its continuation bytes
+        // into the next block; check them raw (both may be missing at the
+        // end of input, which leaves the comment unterminated by a line
+        // terminator).
+        if e2 >> 63 != 0
+            && bytes.get(i + 64) == Some(&0x80)
+            && matches!(bytes.get(i + 65), Some(&(0xa8..=0xa9)))
+        {
+            return i + 66;
         }
         i += 64;
     }
-    match memchr(b'\n', &bytes[i..]) {
-        Some(nl) => i + nl + 1,
+    match line_comment_end(&bytes[i..]) {
+        Some(past) => i + past,
         None => len,
     }
 }
@@ -983,6 +1003,61 @@ mod tests {
         }
     }
 
+    /// ES5.1 line comments end at every LineTerminator: LF, CR, or the
+    /// U+2028/U+2029 sequences. Every kernel must agree with the scalar
+    /// path at every alignment against the 64-byte blocks, including
+    /// sequences straddling a boundary and `e2`-prefixed lookalikes in the
+    /// comment body.
+    #[test]
+    fn line_comment_terminators() {
+        // No terminator at all: the comment runs to the end of input.
+        differential(b"// c");
+        for term in ["\n", "\r", "\r\n", "\u{2028}", "\u{2029}"] {
+            let input = format!("// c{term}1");
+            differential(input.as_bytes());
+            assert_eq!(idx(input.as_bytes()), vec![4 + term.len() as u32]);
+        }
+        // A terminator right after the opener; repeated CRs; mid-document.
+        differential(b"//\r1");
+        differential(b"//\r\r\n1");
+        differential(b"a // c\rb");
+        differential(b"// \r"); // terminator at end of input
+        differential("// \u{2028}".as_bytes());
+        // e2-prefixed lookalikes never end the comment (U+2027, U+200B,
+        // U+202F), and raw continuation-looking bytes neither.
+        for look in ["\u{2027}", "\u{200b}", "\u{202f}"] {
+            let input = format!("// c{look}1");
+            differential(input.as_bytes());
+            assert_eq!(
+                idx(input.as_bytes()),
+                Vec::<u32>::new(),
+                "lookalike {look:?}"
+            );
+        }
+        differential(b"//\x80\xa8\xff1");
+        differential(b"//\xe2");
+        differential(b"//\xe2\x80");
+        // An `e2 80` prefix whose third byte is an ASCII terminator: the
+        // candidate must lose to the real terminator right after it.
+        differential("// c\u{2027}\n1".as_bytes());
+        differential("// c\u{2027}\r1".as_bytes());
+        // Block comments are unaffected: CR, LS and PS stay content.
+        differential("/* a\rb */1".as_bytes());
+        differential("/* a\u{2028}b */1".as_bytes());
+        // Every alignment against the blocks: each terminator after k
+        // body bytes, and a lookalike at the same alignments (its bytes
+        // land on every block position, including the last two of a block,
+        // where the continuation check crosses into the next block).
+        for k in 0..=140usize {
+            for term in ["\n", "\r", "\r\n", "\u{2028}", "\u{2029}"] {
+                differential(format!("//{}{term}1", "c".repeat(k)).as_bytes());
+            }
+            let look = format!("//{}\u{2027}", "c".repeat(k));
+            differential(look.as_bytes());
+            differential(format!("{look}1").as_bytes());
+        }
+    }
+
     #[test]
     fn strings_quotes_and_escapes() {
         differential(br#""abc""#);
@@ -1233,8 +1308,8 @@ mod tests {
             .copied()
             .chain([
                 0x00, 0x01, 0x08, 0x0e, 0x1f, 0x7f, 0xc2, 0x85, 0xa0, 0xc3, 0xa9, 0xc0, 0xc1, 0xe1,
-                0x9a, 0x80, 0xe2, 0x81, 0x9f, 0xe3, 0xef, 0xbb, 0xbf, 0xa8, 0xa9, 0xaf, 0x8a, 0x8b,
-                0xf0, 0x90, 0xf4, 0x8f, 0xf8, 0xff,
+                0x9a, 0x80, 0xe2, 0x81, 0x9f, 0xe3, 0xef, 0xbb, 0xbf, 0xa7, 0xa8, 0xa9, 0xaf, 0x8a,
+                0x8b, 0xf0, 0x90, 0xf4, 0x8f, 0xf8, 0xff,
             ])
             .collect();
         let mut ok_seen = 0;
@@ -1315,11 +1390,20 @@ mod tests {
                         }
                     },
                     10 => {
-                        // Line comment; sometimes without the newline.
+                        // Line comment ending in any line terminator, or
+                        // none.
                         doc.extend_from_slice(b"//");
                         doc.extend(std::iter::repeat_n(b'x', rng.random_range(0..12)));
-                        if rng.random_bool(0.7) {
-                            doc.push(b'\n');
+                        match rng.random_range(0..6) {
+                            0 => {},
+                            1 => doc.push(b'\n'),
+                            2 => doc.push(b'\r'),
+                            3 => {
+                                doc.push(b'\r');
+                                doc.push(b'\n');
+                            },
+                            4 => doc.extend_from_slice(&[0xe2, 0x80, 0xa8]),
+                            _ => doc.extend_from_slice(&[0xe2, 0x80, 0xa9]),
                         }
                     },
                     11 => {
