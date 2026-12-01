@@ -69,6 +69,10 @@ where
 
 /// Deserialize `T` from a JSON5 document; delegates to [`crate::de`].
 ///
+/// The serde walk recurses through visitor frames and needs a large stack
+/// for deeply nested documents — about 32 KiB per nesting level; see
+/// [`crate::de::from_str`] for the constraint and its remedy.
+///
 /// ```
 /// #[derive(serde::Deserialize)]
 /// struct Point {

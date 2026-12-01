@@ -11,7 +11,9 @@
 //!
 //! Pretty output uses two-space indentation and `": "` after keys, byte
 //! compatible with `serde_json::to_string_pretty` on JSON-representable
-//! values.
+//! values. Floats format through zmij (ECMAScript `Number::toString` style,
+//! `1e+300`), so the compatibility holds for the serde_json versions that
+//! use zmij (>= 1.0.147); older ryu-based versions print `1e300`.
 
 use core::{mem::MaybeUninit, ptr};
 
@@ -1395,7 +1397,10 @@ pub(crate) mod serde_impls {
     /// [`crate::ser::to_string`]; routing it through any serde serializer
     /// (including serde_json's) yields the identical DOM representation for
     /// JSON-representable values. Non-finite floats differ: serde_json
-    /// renders them as `null`, this crate as the JSON5 literals.
+    /// renders them as `null`, this crate as the JSON5 literals. Floats
+    /// format through zmij (ECMAScript `Number::toString` style), so byte
+    /// identity against serde_json holds from its zmij switch (1.0.147)
+    /// onward; older ryu-based versions print `1e300` for `1e+300`.
     impl Serialize for Value<'_> {
         fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
         where

@@ -478,8 +478,10 @@ impl core::fmt::Display for LazyValue<'_> {
 /// separator placement, nesting depth, and the byte alphabet outside
 /// strings and comments (any byte that is neither a separator nor a token
 /// byte is rejected with the DOM parser's error) — and stops there:
-/// members that are skipped over are not grammar-checked (an invalid
-/// escape inside a non-matching string is not reported). The returned
+/// object keys in the containers along the path are fully grammar-checked
+/// (each must be compared against the path segment), while member values
+/// that are skipped over are only located (an invalid escape inside a
+/// non-matching string is not reported). The returned
 /// value validates its own grammar through its accessors, exactly like
 /// the DOM parser. One divergence in error selection remains: the walk is
 /// a single pass, so a structural error early in the document can be
@@ -542,10 +544,9 @@ fn descend<'a>(
 
 /// Iterate the members of the object at `(start, end)` and return the
 /// range of the member matching `key` — the last match, mirroring the
-/// DOM's duplicate-key semantics. Keys are fully validated and unescaped
-/// (matching keys are grammar-checked, exactly like the DOM path); member
-/// values are only located ([`value_end`]), their grammar left to the
-/// accessors.
+/// DOM's duplicate-key semantics. Every key is fully validated and
+/// unescaped (they are all compared against `key`); member values are
+/// only located ([`value_end`]), their grammar left to the accessors.
 fn object_member(
     bytes: &[u8],
     start: usize,

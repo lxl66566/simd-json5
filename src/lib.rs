@@ -9,7 +9,11 @@
 //!
 //! Typed serialization (default feature `serde`) accepts only string-like map
 //! keys; integer, bool or float keys are rejected with an error instead of
-//! being rendered as quoted strings the way `serde_json` does.
+//! being rendered as quoted strings the way `serde_json` does. Typed
+//! deserialization recurses through serde visitor frames — about 32 KiB of
+//! stack per nesting level — so deeply nested documents can abort the process
+//! on default thread stacks at depths far below [`MAX_DEPTH`]; run deep input
+//! on a thread with a large stack.
 //!
 //! For point lookups, [`get`] locates a value by a path of object keys and
 //! array indices without building a DOM. The walk validates the document's

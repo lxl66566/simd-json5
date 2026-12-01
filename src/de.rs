@@ -43,6 +43,13 @@ use crate::{
 
 /// Deserialize `T` from a JSON5 document, borrowing string data from `s`
 /// where possible.
+///
+/// The walk recurses through serde visitor frames, so nesting depth costs
+/// stack — roughly 32 KiB per level, about 32 MiB near
+/// [`crate::value::MAX_DEPTH`]. Default thread stacks (2 MiB for spawned
+/// threads, about 8 MiB for the main thread) abort the process at depths
+/// far below the limit, with no catchable error; run deep documents on a
+/// thread with a large stack ([`std::thread::Builder::stack_size`]).
 pub fn from_str<'de, T>(s: &'de str) -> Result<T>
 where
     T: serde::Deserialize<'de>,

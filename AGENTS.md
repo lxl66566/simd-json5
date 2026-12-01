@@ -11,9 +11,13 @@ Project policy for agents working in this repository:
 - f32 targets (values and map keys) round once, decimal to f32; only hex literals wider than 64 bits narrow from their exact f64 value.
 - Type-error offsets are the read cursor where the error surfaced, not the start of the offending value.
 - Serializer map keys must be string-like: `str`, `char`, unit-variant names, and `Some(inner)` of a string-like value. `None` and other non-strings are rejected.
+- `serialize_bytes` is rejected with an error; JSON5 has no binary type, and a serde_json-style byte array would misrepresent the input. Only hand-written impls or `serde_bytes` reach this.
+- Unquoted identifier keys validate only the ASCII classes `[A-Za-z0-9_$]`; every non-ASCII code point is accepted without ID_Start/ID_Continue category checks, and `\u` escapes are not category-checked. Full Unicode identifier tables are out of scope.
 - `SerializeMap` protocol violations (key without value, and similar) raise an error instead of emitting malformed JSON5.
 - `Value::Object` equality compares member sets and ignores insertion order; insertion order governs iteration and serialization only.
 - Numeric map keys parse with the JSON5 number grammar, same as the value path: hex, leading `+`, `Infinity`/`NaN` accepted; Rust `FromStr` keyword spellings (`inf`, `nan`) rejected; `-0` keys narrow to signless zero for unsigned targets.
+- The DOM folds the integer literal `-0` to `I64(0)`, losing the sign; only `-0.0` spellings with a fraction or exponent reach f64 and keep `-0.0`. `Value` has no signed-zero integer variant.
+- `\u` escapes that decode to a lone surrogate raise `InvalidUnicodeEscape`; `char` cannot represent surrogate code points, and U+FFFD replacement would silently corrupt data.
 - `Display for Value` honors the alternate flag: `{:#}` matches `to_string_pretty`, `{}` stays compact.
 - `parser::parse` and `de::from_str` draw stage-1 buffers from thread-local pools (the COUNTS_POOL policy); new stage-1 entry points should use `parser::Stage1Buffers::take` instead of allocating.
 
