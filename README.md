@@ -24,7 +24,7 @@ Serialization throughput, decimal MB/s, higher is better:
 | canada.json       |       1048 |   106 |         318 |   **1078** |
 | json5.json5       |   **1831** |   271 |         374 |          - |
 
-Reproduce with `uv run benches/report.py --run`; `cargo bench --bench parse --bench serialize` runs the full criterion suites.
+Reproduce with `uv run benches/report.py --run`; `cargo bench --bench parse --bench serialize` runs the full tourbillon suites.
 
 ## Usage
 

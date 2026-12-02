@@ -3,29 +3,31 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""Run the criterion benchmarks in two git refs and export the dated record.
+"""Run the tourbillon benchmarks in two git refs and export the dated record.
 
-The criterion suites (`benches/parse.rs`, `benches/serialize.rs`) are the
-single measurement definition; this script only orchestrates them: create a
-detached worktree per ref under a temp dir, run `cargo bench` there filtered
-to this crate's benchmarks, diff the two `target/criterion` trees, and write
-`benches/results/{date}_{slug}_ab.json`.
+The bench suites (`benches/parse.rs`, `benches/serialize.rs`) are the single
+measurement definition; this script only orchestrates them: create a detached
+worktree per ref under a temp dir, run `cargo bench` there with a per-side
+`--json` run document, and write `benches/results/{date}_{slug}_ab.json`.
 
 Sides are measured sequentially (base first) with each side's own target
-dir; the suite's warmup/measurement windows stand in for drift-cancelling
-alternation. Defaults are a quick configuration (20 samples, 1 s warmup,
-2 s measurement, ~2 minutes per side including the build); pass larger
-values for a firmer record. Manual `cargo bench` runs keep criterion's
-defaults.
+dir; tourbillon's interleaved A/B is available via `--compare latest` within
+one workspace, not across worktrees, so cross-ref records rely on the dated
+modal measurement. Each side runs `--no-resume`, because a worktree's
+fingerprint is fresh anyway and a resumed run would report cached samples.
+Defaults target a quick configuration (2% precision, 3 s cap per bench,
+~2 minutes per side including the build); pass tighter values for a firmer
+record.
 
-The A/B only runs this crate's benchmarks.
+The record stores the median and the minimum per-iteration time for each
+bench, both as reported in tourbillon's run document.
 
 Metadata is limited to what is collectable automatically (date, cpu, rustc,
 os, commits, corpus sizes); the human-written fields of older records (kind,
 purpose, method, note) are omitted.
 
 Usage: uv run benches/ab.py <base_ref> [head_ref] [--slug S]
-       [--sample-size N] [--warm-up-time S] [--measurement-time S]
+       [--precision PCT] [--max-time DUR]
 
 `head_ref` defaults to HEAD; both sides are measured from committed state,
 so commit before running.
@@ -79,8 +81,8 @@ def environment() -> dict:
     }
 
 
-def bench_side(side: str, ref: str, tmp: Path, args: argparse.Namespace) -> None:
-    """Worktree at `ref`, criterion run there into target/ab/{side}."""
+def bench_side(side: str, ref: str, tmp: Path, args: argparse.Namespace) -> Path:
+    """Worktree at `ref`, tourbillon run there into target/ab/{side}."""
     print(f"benching {side} ({ref})...", flush=True)
     wt = tmp / side
     subprocess.run(
@@ -94,53 +96,50 @@ def bench_side(side: str, ref: str, tmp: Path, args: argparse.Namespace) -> None
     # wipe fully: a cached bench binary embeds its (long-gone) worktree path
     # via CARGO_MANIFEST_DIR, so cross-run incremental reuse is unsound
     shutil.rmtree(target, ignore_errors=True)
+    out = tmp / f"{side}.json"
     env = os.environ | {"CARGO_TARGET_DIR": str(target)}
     subprocess.run(
         [
             "cargo", "bench", "--bench", "parse", "--bench", "serialize", "--",
-            "--sample-size", str(args.sample_size),
-            "--warm-up-time", str(args.warm_up_time),
-            "--measurement-time", str(args.measurement_time),
             OURS,
+            "--json", str(out),
+            "--no-resume",
+            "--precision", f"{args.precision:g}%",
+            "--max-time", args.max_time,
         ],
         cwd=wt,
         env=env,
         check=True,
     )
+    return out
 
 
-def collect_side(side: str) -> dict[tuple[str, str], dict]:
-    """Median/std-dev/sample count per (group, corpus) from criterion output.
+def collect_side(path: Path) -> dict[tuple[str, str], dict]:
+    """Median/min/sample count per (op, corpus) from one tourbillon run document.
 
-    Criterion flattens group/function names into directory names with `_`
-    (e.g. group `parse` + corpus `twitter.json` -> `parse_twitter.json`,
-    function `twitter.json/simd-json5` -> `twitter.json_simd-json5`).
+    Bench ids are `op/corpus/implementation`, where `op` itself may contain
+    slashes (`parse/slice`, `serialize/typed`).
     """
+    doc = json.loads(path.read_text())
     acc: dict[tuple[str, str], dict] = {}
-    for est in sorted((AB_TARGETS / side / "criterion").glob("*/*/new/estimates.json")):
-        group_dir, fn_dir = est.relative_to(AB_TARGETS / side / "criterion").parts[:2]
-        if fn_dir == OURS:
-            op, corpus = group_dir.split("_", 1)
-        elif fn_dir.endswith(f"_{OURS}"):
-            op = group_dir.replace("_", "/", 1)
-            corpus = fn_dir.removesuffix(f"_{OURS}")
-        else:
+    for result in doc["results"]:
+        parts = result["id"].split("/")
+        if len(parts) < 3 or parts[-1] != OURS:
             continue
-        estimates = json.loads(est.read_text())
-        sample = json.loads((est.parent / "sample.json").read_text())
-        times = sample["times"] if isinstance(sample, dict) else sample
-        iters = sample["iters"] if isinstance(sample, dict) else [1.0] * len(times)
+        op, corpus = "/".join(parts[:-2]), parts[-2]
+        estimate = result["estimate"]
+        if "min_ns" not in estimate:
+            sys.exit(
+                f"{path}: run document predates tourbillon 0.3 (no estimate.min_ns); "
+                "measure both refs with tourbillon >= 0.3"
+            )
         acc[(op, corpus)] = {
-            "median_ns": estimates["median"]["point_estimate"],
-            # times are per-sample totals; per-iteration time is times/iters
-            "min_ns": min(t / n for t, n in zip(times, iters)),
-            "samples": len(times),
+            "median_ns": estimate["median_ns"],
+            "min_ns": estimate["min_ns"],
+            "samples": result["samples"]["count"],
+            "note": result["note"],
         }
     return acc
-
-
-def median(vals: list[int]) -> int:
-    return sorted(vals)[len(vals) // 2]
 
 
 def main() -> None:
@@ -152,9 +151,8 @@ def main() -> None:
         "head", nargs="?", default="HEAD", help="git ref to measure as the head (default HEAD)"
     )
     parser.add_argument("--slug", help="record filename slug: {date}_{slug}_ab.json")
-    parser.add_argument("--sample-size", type=int, default=20)
-    parser.add_argument("--warm-up-time", type=float, default=1.0)
-    parser.add_argument("--measurement-time", type=float, default=2.0)
+    parser.add_argument("--precision", type=float, default=2.0, help="target CI half-width in percent")
+    parser.add_argument("--max-time", default="3s", help="per-bench wall-time cap (e.g. 3s, 500ms)")
     args = parser.parse_args()
 
     if git("status", "--porcelain"):
@@ -165,17 +163,19 @@ def main() -> None:
 
     tmp = Path(tempfile.mkdtemp(prefix="simd-json5-ab-"))
     try:
-        for side, ref in (("base", args.base), ("head", args.head)):
-            bench_side(side, ref, tmp, args)
+        paths = {
+            side: bench_side(side, ref, tmp, args)
+            for side, ref in (("base", args.base), ("head", args.head))
+        }
 
-        sides = {side: collect_side(side) for side in ("base", "head")}
+        sides = {side: collect_side(path) for side, path in paths.items()}
         if not sides["base"]:
-            sys.exit(f"no {OURS} estimates under {AB_TARGETS / 'base' / 'criterion'}")
+            sys.exit(f"no {OURS} results in {paths['base']}")
         if set(sides["base"]) != set(sides["head"]):
             sys.exit("base and head produced different (op, corpus) sets; bench suites likely differ")
         unknown = {op for op, _ in sides["base"] if op not in OP_ORDER}
         if unknown:
-            sys.exit(f"criterion reports groups outside {OP_ORDER}: {sorted(unknown)}")
+            sys.exit(f"tourbillon reports ops outside {OP_ORDER}: {sorted(unknown)}")
         keys = sorted(
             sides["base"], key=lambda k: (OP_ORDER.index(k[0]), CORPORA.index(k[1]))
         )

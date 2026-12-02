@@ -1,4 +1,4 @@
-//! Criterion parse benchmarks: `simd-json5` against the other Rust JSON5
+//! Parse benchmarks: `simd-json5` against the other Rust JSON5
 //! implementations (`json5`, `serde-json5`) and the established JSON
 //! implementations (`serde_json`, `simd-json`, `sonic-rs`).
 //!
@@ -7,7 +7,7 @@
 
 use std::{fs, hint::black_box, path::PathBuf};
 
-use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
+use tourbillon::{BenchSpec, RegistryBuilder, Throughput, bench_fn, bench_with_setup_mut};
 
 /// `(file, is_strict_json)`.
 const CORPORA: [(&str, bool); 4] = [
@@ -35,102 +35,120 @@ fn sonic_available() -> bool {
     true
 }
 
-fn bench_parse(c: &mut Criterion) {
+fn id(op: &str, corpus: &str, implementation: &str) -> String {
+    format!("{op}/{corpus}/{implementation}")
+}
+
+/// Group the spec by operation and declare the whole corpus as its
+/// per-iteration throughput volume.
+fn grouped(spec: BenchSpec, op: &str, bytes: usize) -> BenchSpec {
+    let mut spec = spec.throughput(Throughput::BytesDecimal(bytes as u64));
+    spec.group = op.split('/').map(str::to_owned).collect();
+    spec
+}
+
+fn main() {
+    let mut registry = RegistryBuilder::new();
     for (name, is_json) in CORPORA {
-        let text = corpus(name);
-        let mut group = c.benchmark_group(format!("parse/{name}"));
-        group.throughput(Throughput::Bytes(text.len() as u64));
+        // The benchmark process is short-lived; leaking lets the parsed DOMs
+        // borrow the corpus for the whole run.
+        let text: &'static str = Box::leak(corpus(name).into_boxed_str());
+        let bytes: &'static [u8] = text.as_bytes();
 
-        group.bench_function("simd-json5", |b| {
-            b.iter(|| black_box(simd_json5::from_str(black_box(&text)).unwrap()));
-        });
+        registry = registry.bench(grouped(
+            bench_fn(&id("parse", name, "simd-json5"), move || {
+                black_box(simd_json5::from_str(black_box(text)).unwrap());
+            }),
+            "parse",
+            text.len(),
+        ));
 
-        group.bench_function("json5", |b| {
-            b.iter(|| black_box(json5::from_str::<serde_json::Value>(black_box(&text)).unwrap()));
-        });
+        registry = registry.bench(grouped(
+            bench_fn(&id("parse", name, "json5"), move || {
+                black_box(json5::from_str::<serde_json::Value>(black_box(text)).unwrap());
+            }),
+            "parse",
+            text.len(),
+        ));
 
-        group.bench_function("serde-json5", |b| {
-            b.iter(|| {
-                black_box(serde_json5::from_str::<serde_json::Value>(black_box(&text)).unwrap())
-            });
-        });
+        registry = registry.bench(grouped(
+            bench_fn(&id("parse", name, "serde-json5"), move || {
+                black_box(serde_json5::from_str::<serde_json::Value>(black_box(text)).unwrap());
+            }),
+            "parse",
+            text.len(),
+        ));
 
         if is_json {
-            group.bench_function("serde_json", |b| {
-                b.iter(|| {
-                    black_box(serde_json::from_str::<serde_json::Value>(black_box(&text)).unwrap())
-                });
-            });
+            registry = registry.bench(grouped(
+                bench_fn(&id("parse", name, "serde_json"), move || {
+                    black_box(serde_json::from_str::<serde_json::Value>(black_box(text)).unwrap());
+                }),
+                "parse",
+                text.len(),
+            ));
 
-            // simd-json mutates its input, so each iteration gets a private
-            // copy prepared outside the measured routine.
-            let bytes = text.as_bytes().to_vec();
-            group.bench_function("simd-json", |b| {
-                b.iter_batched(
-                    || bytes.clone(),
-                    |mut data| black_box(simd_json::to_owned_value(data.as_mut_slice()).unwrap()),
-                    BatchSize::LargeInput,
-                );
-            });
+            // simd-json mutates its input, so each execution receives a fresh
+            // copy; the clone is inside the measured routine.
+            registry = registry.bench(grouped(
+                bench_with_setup_mut(
+                    &id("parse", name, "simd-json"),
+                    move || bytes.to_vec(),
+                    |mut data: Vec<u8>| {
+                        black_box(simd_json::to_owned_value(data.as_mut_slice()).unwrap());
+                    },
+                ),
+                "parse",
+                text.len(),
+            ));
 
             if sonic_available() {
-                group.bench_function("sonic-rs", |b| {
-                    b.iter(|| {
-                        black_box(sonic_rs::from_str::<sonic_rs::Value>(black_box(&text)).unwrap())
-                    });
-                });
+                registry = registry.bench(grouped(
+                    bench_fn(&id("parse", name, "sonic-rs"), move || {
+                        black_box(sonic_rs::from_str::<sonic_rs::Value>(black_box(text)).unwrap());
+                    }),
+                    "parse",
+                    text.len(),
+                ));
             }
         }
-        group.finish();
-    }
-}
 
-/// `from_slice` adds whole-input UTF-8 validation on top of `from_str`.
-fn bench_slice(c: &mut Criterion) {
-    let mut group = c.benchmark_group("parse/slice");
-    for (name, _) in CORPORA {
-        let bytes = corpus(name).into_bytes();
-        group.throughput(Throughput::Bytes(bytes.len() as u64));
-        group.bench_function(format!("{name}/simd-json5"), |b| {
-            b.iter(|| black_box(simd_json5::from_slice(black_box(&bytes)).unwrap()));
-        });
-    }
-    group.finish();
-}
+        // `from_slice` adds whole-input UTF-8 validation on top of `from_str`.
+        registry = registry.bench(grouped(
+            bench_fn(&id("parse/slice", name, "simd-json5"), move || {
+                black_box(simd_json5::from_slice(black_box(bytes)).unwrap());
+            }),
+            "parse/slice",
+            text.len(),
+        ));
 
-/// Typed (serde) parsing: our serde layer into a zero-copy `Value` DOM
-/// against `serde_json`'s `Value`. The DOM `from_str` groups above show the
-/// serde-layer overhead by comparison.
-#[cfg(feature = "serde")]
-fn bench_typed(c: &mut Criterion) {
-    let mut group = c.benchmark_group("parse/typed");
-    for (name, is_json) in CORPORA {
-        let text = corpus(name);
-        group.throughput(Throughput::Bytes(text.len() as u64));
+        // Typed (serde) parsing: our serde layer into a zero-copy `Value`
+        // DOM against `serde_json`'s `Value`. The DOM benches above show the
+        // serde-layer overhead by comparison.
+        #[cfg(feature = "serde")]
+        {
+            if is_json {
+                registry = registry.bench(grouped(
+                    bench_fn(&id("parse/typed", name, "serde_json"), move || {
+                        black_box(
+                            serde_json::from_str::<serde_json::Value>(black_box(text)).unwrap(),
+                        );
+                    }),
+                    "parse/typed",
+                    text.len(),
+                ));
+            }
 
-        if is_json {
-            group.bench_function(format!("{name}/serde_json"), |b| {
-                b.iter(|| {
-                    black_box(serde_json::from_str::<serde_json::Value>(black_box(&text)).unwrap())
-                });
-            });
+            registry = registry.bench(grouped(
+                bench_fn(&id("parse/typed", name, "simd-json5"), move || {
+                    black_box(
+                        simd_json5::de::from_str::<simd_json5::Value>(black_box(text)).unwrap(),
+                    );
+                }),
+                "parse/typed",
+                text.len(),
+            ));
         }
-
-        group.bench_function(format!("{name}/simd-json5"), |b| {
-            b.iter(|| {
-                black_box(simd_json5::de::from_str::<simd_json5::Value>(black_box(&text)).unwrap())
-            });
-        });
     }
-    group.finish();
+    tourbillon::main_with(registry);
 }
-
-fn bench_benches(c: &mut Criterion) {
-    bench_parse(c);
-    bench_slice(c);
-    #[cfg(feature = "serde")]
-    bench_typed(c);
-}
-
-criterion_group!(benches, bench_benches);
-criterion_main!(benches);

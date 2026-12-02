@@ -3,24 +3,25 @@
 # requires-python = ">=3.11"
 # dependencies = ["matplotlib"]
 # ///
-"""Collect criterion results into benches/results/ and render SVG charts.
+"""Collect tourbillon results into benches/results/ and render SVG charts.
 
-Reads target/criterion/**/new/estimates.json written by
-`cargo bench --bench parse --bench serialize` and writes the JSON record
-plus parse.svg / serialize.svg throughput charts for the README. The record
-file has a fixed name so the repo carries exactly one latest benchmark
-record.
+Reads the run documents written to target/tourbillon/{parse,serialize}.json
+by `cargo bench --bench <target> -- --json ...` and writes the JSON record
+plus parse.svg / serialize.svg throughput charts for the README. Each bench
+target is a separate executable with its own fingerprint, so each writes its
+own document. The record file has a fixed name so the repo carries exactly
+one latest benchmark record.
 
 Throughput uses the median (robust against tail noise, matching ab.py); the
 mean is kept in the record for reference.
 
 Usage: uv run benches/report.py [--run] [--full]
-       [--sample-size N] [--warm-up-time S] [--measurement-time S]
+       [--precision PCT] [--max-time DUR]
 
---run executes the benches first with a quick configuration (50 samples,
-1 s warmup, 3 s measurement) filtered to the README comparison groups,
-skipping the slice/typed diagnostic groups (~3 min instead of ~10).
---full measures every group at criterion defaults.
+--run executes the benches first with a quick configuration (2% precision,
+3 s cap per bench). --full measures with tighter settings (1% precision,
+10 s cap). Both run every group; the record keeps the README comparison
+groups only.
 """
 
 from __future__ import annotations
@@ -42,7 +43,8 @@ from matplotlib.patches import Patch
 from matplotlib.ticker import FuncFormatter, NullFormatter
 
 REPO = Path(__file__).resolve().parents[1]
-CRITERION = REPO / "target" / "criterion"
+RUN_DIR = REPO / "target" / "tourbillon"
+RUN_JSON = {target: RUN_DIR / f"{target}.json" for target in ("parse", "serialize")}
 DATA = REPO / "benches" / "data"
 RESULTS = REPO / "benches" / "results"
 RECORD = RESULTS / "benchmarks.json"
@@ -63,45 +65,50 @@ def color(impl: str) -> str:
     return COLOR_JSON5 if impl in JSON5_IMPLS else COLOR_JSON
 
 
-def collect_criterion() -> list[dict]:
-    """Latest estimates for every comparison benchmark.
+def collect_run() -> list[dict]:
+    """Latest results for every comparison benchmark.
 
-    Criterion flattens group/function names into directory names with `_`
-    (e.g. group `parse` + corpus `twitter.json` -> `parse_twitter.json`).
+    Bench ids are `benchmark/corpus/implementation`; `parse/slice` and
+    `parse/typed` (and `serialize/typed`) carry an extra path segment and are
+    diagnostics, not README comparison rows.
     """
     out = []
-    for est in sorted(CRITERION.glob("*/*/new/estimates.json")):
-        group_dir, impl = est.relative_to(CRITERION).parts[:2]
-        bench, _, corpus = group_dir.partition("_")
-        if bench not in ("parse", "serialize") or corpus not in CORPORA or impl not in IMPLS:
+    for path in RUN_JSON.values():
+        if not path.is_file():
             continue
-        estimates = json.loads(est.read_text())
-        sample = json.loads((est.parent / "sample.json").read_text())
-        times = sample["times"] if isinstance(sample, dict) else sample
-        out.append({
-            "benchmark": bench,
-            "corpus": corpus,
-            "impl": impl,
-            "mean_ns": estimates["mean"]["point_estimate"],
-            "median_ns": estimates["median"]["point_estimate"],
-            "std_dev_ns": estimates["std_dev"]["point_estimate"],
-            "samples": len(times),
-        })
+        doc = json.loads(path.read_text())
+        for result in doc["results"]:
+            parts = result["id"].split("/")
+            if len(parts) != 3:
+                continue
+            benchmark, corpus, impl = parts
+            if benchmark not in ("parse", "serialize") or corpus not in CORPORA or impl not in IMPLS:
+                continue
+            estimate = result["estimate"]
+            out.append({
+                "benchmark": benchmark,
+                "corpus": corpus,
+                "impl": impl,
+                "mean_ns": estimate["mean_ns"],
+                "median_ns": estimate["median_ns"],
+                "mad_ns": estimate["mad_ns"],
+                "samples": result["samples"]["count"],
+            })
     return out
 
 
 def run_benches(args: argparse.Namespace) -> None:
-    cmd = [
-        "cargo", "bench", "--bench", "parse", "--bench", "serialize", "--",
-        "--sample-size", str(args.sample_size),
-        "--warm-up-time", str(args.warm_up_time),
-        "--measurement-time", str(args.measurement_time),
-    ]
-    if not args.full:
-        corpora = "|".join(c.replace(".", r"\.") for c in CORPORA)
-        cmd.append(f"^(parse|serialize)/({corpora})/")
-    print("$ " + " ".join(cmd), flush=True)
-    subprocess.run(cmd, cwd=REPO, check=True)
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    for target, out in RUN_JSON.items():
+        cmd = [
+            "cargo", "bench", "--bench", target, "--",
+            "--json", str(out),
+            "--no-resume",
+            "--precision", f"{args.precision:g}%",
+            "--max-time", args.max_time,
+        ]
+        print("$ " + " ".join(cmd), flush=True)
+        subprocess.run(cmd, cwd=REPO, check=True)
 
 
 def environment() -> dict:
@@ -227,24 +234,23 @@ def main() -> None:
     parser.add_argument("--run", action="store_true", help="run the benches before collecting")
     parser.add_argument(
         "--full", action="store_true",
-        help="with --run: every group at criterion defaults instead of the quick "
-        "comparison-group configuration",
+        help="with --run: tighten precision and the per-bench time cap instead of the quick "
+        "configuration",
     )
-    parser.add_argument("--sample-size", type=int, default=50)
-    parser.add_argument("--warm-up-time", type=float, default=1.0)
-    parser.add_argument("--measurement-time", type=float, default=3.0)
+    parser.add_argument("--precision", type=float, default=2.0, help="target CI half-width in percent")
+    parser.add_argument("--max-time", default="3s", help="per-bench wall-time cap (e.g. 3s, 500ms)")
     args = parser.parse_args()
 
     if args.full:
-        args.sample_size, args.warm_up_time, args.measurement_time = 100, 3.0, 5.0
+        args.precision, args.max_time = 1.0, "10s"
     if args.run:
         run_benches(args)
 
-    if not CRITERION.is_dir():
-        sys.exit("target/criterion not found; run `cargo bench --bench parse --bench serialize` first")
-    results = collect_criterion()
+    if not any(path.is_file() for path in RUN_JSON.values()):
+        sys.exit(f"no run documents in {RUN_DIR}; run `cargo bench --bench <target> -- --json ...` first")
+    results = collect_run()
     if not results:
-        sys.exit("no comparison estimates found; run the parse and serialize benches first")
+        sys.exit("no comparison results found; run the parse and serialize benches first")
 
     sizes = {p.name: p.stat().st_size for p in DATA.iterdir() if p.suffix in (".json", ".json5")}
     record = environment() | {"corpus_bytes": sizes, "results": results}
