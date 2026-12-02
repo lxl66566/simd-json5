@@ -1,6 +1,6 @@
 [package]
 name         = "simd-json5"
-version      = "0.3.1"
+version      = "0.3.2"
 edition      = "2024"
 rust-version = "1.89"
 description  = "SIMD-accelerated JSON5 parser and serializer with serde support"

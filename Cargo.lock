@@ -616,7 +616,7 @@ dependencies = [
 
 [[package]]
 name = "simd-json5"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "fast-float2",
  "fearless_simd",
