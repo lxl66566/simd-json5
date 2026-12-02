@@ -24,5 +24,6 @@ Project policy for agents working in this repository:
 ## Benchmarking
 
 - Tourbillon wall deltas are dominated by per-build code-layout rolls: ±5-15% per cell, stable per source state, affecting even code a change never touched. Instruction counts are the deterministic truth. Attribute a regression with callgrind Ir per call on the bench binaries (`valgrind --tool=callgrind <bench-bin> '<op>/<corpus>/simd-json5' --no-resume --max-time 2s`, inclusive Ir of the entry fn over its call count) before believing a wall delta; two independent `ab.py` runs for merge verdicts; discount single-run >4% outliers.
+- `ab.py` records tourbillon's replay-interleaved `comparison.pct/verdict` per cell; `median_delta_pct` is the unpaired solo-median delta for context. Both measured refs must use tourbillon >= 0.3.
 - The release profile keeps `lto = "thin"`: fat LTO measured equal instruction counts with no wall gain and slower builds; no-LTO measured no gain either.
 - A stage-1 token-end table was measured and dropped: it trades string-heavy corpora for number-heavy ones (citm/twitter +3-8% Ir versus canada -5.5% Ir). A fused single-push (start, end) index is the design that could pay; see `perf/parser-core-orig`.
