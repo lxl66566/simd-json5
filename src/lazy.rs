@@ -50,32 +50,83 @@ enum Open {
     Object { state: ObjState },
 }
 
+/// Per-lane `== c` flag for the SWAR whitespace scan: the high bit of lane
+/// `b` is set exactly when `b == c`. The caller guarantees every byte is
+/// ASCII, so the per-lane `+ 0x7F` stays below `0x100`.
+const fn swar_eq(w: u64, c: u8) -> u64 {
+    let diff = w ^ ((c as u64) * 0x0101_0101_0101_0101);
+    !((diff + 0x7f7f_7f7f_7f7f_7f7f) & 0x8080_8080_8080_8080)
+}
+
+/// End of the ASCII whitespace run starting at `i`: space and `\t`..`\r`.
+/// Non-ASCII bytes and every other ASCII byte stop the run for the caller's
+/// separator loop to classify. Out of line keeps the inlined separator loop
+/// compact on documents without whitespace.
+#[inline(never)]
+fn skip_ascii_ws(bytes: &[u8], mut i: usize) -> usize {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    while i + 8 <= bytes.len() {
+        // SAFETY: the loop condition keeps the 8-byte unaligned load inside
+        // `bytes`.
+        let w = unsafe { bytes.as_ptr().add(i).cast::<u64>().read_unaligned() };
+        if w & HI != 0 {
+            break;
+        }
+        // Lane flags: space or `0x09..=0x0D`. All lanes are ASCII, so the
+        // per-lane adds never carry into the next lane.
+        let space = swar_eq(w, b' ');
+        let range = (w + 0x7777_7777_7777_7777) & !(w + 0x7272_7272_7272_7272) & HI;
+        let ws = space | range;
+        if ws == HI {
+            i += 8;
+            continue;
+        }
+        // Stop at the first non-whitespace lane.
+        return i + ((!ws & HI).trailing_zeros() as usize) / 8;
+    }
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b' ' || b.wrapping_sub(b'\t') <= 4 {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
 /// Position of the first decision point (non-separator byte) at or after
 /// `from`: ASCII whitespace, comments and Unicode whitespace are skipped.
 /// Bytes outside strings and comments that are neither separators nor
 /// token bytes are rejected with the DOM parser's stage-1 error.
+///
+/// Inlining is load-bearing: the walk calls this at every decision point.
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn skip_seps(bytes: &[u8], mut i: usize) -> Result<usize> {
     loop {
-        match bytes.get(i) {
-            None | Some(&b'"' | &b'\'' | &b'{' | &b'}' | &b'[' | &b']' | &b',' | &b':') => {
-                return Ok(i);
-            },
-            Some(b'\t'..=b'\r' | b' ') => i += 1,
-            Some(b'/') => i = skip_comment(bytes, i)?,
-            Some(&b) if b >= 0x80 => match decode_seq(bytes, i) {
+        let Some(&b) = bytes.get(i) else {
+            return Ok(i);
+        };
+        // One class-table test covers the common stops: structural bytes,
+        // quotes and token bytes.
+        if CLASSES[b as usize] & (class::TOKEN | class::STRUCTURAL | class::DQUOTE | class::SQUOTE)
+            != 0
+        {
+            return Ok(i);
+        }
+        match b {
+            b'\t'..=b'\r' | b' ' => i = skip_ascii_ws(bytes, i + 1),
+            b'/' => i = skip_comment(bytes, i)?,
+            b if b >= 0x80 => match decode_seq(bytes, i) {
                 // Unicode whitespace skips; every other non-ASCII sequence is
                 // an ordinary token byte and stops the scan.
                 Some((cp, len)) if is_unicode_whitespace(cp) => i += len,
                 _ => return Ok(i),
             },
-            // Token bytes stop the scan; malformed UTF-8 cannot occur (the
-            // input is a `&str`). Every other ASCII byte is outside the
-            // stage-1 alphabet (separators and token bytes), so it errors
-            // here exactly like the DOM parser.
-            Some(&b) if CLASSES[b as usize] & class::TOKEN != 0 => return Ok(i),
-            Some(&b) => {
-                return Err(Error::UnexpectedChar { byte: b, offset: i });
-            },
+            // Every other ASCII byte is outside the stage-1 alphabet, so it
+            // errors here exactly like the DOM parser.
+            _ => return Err(Error::UnexpectedChar { byte: b, offset: i }),
         }
     }
 }
@@ -875,6 +926,22 @@ mod tests {
         );
     }
 
+    /// Unicode whitespace and comments are separator classes in every walk
+    /// position, matching the DOM parser's stage-1 separators.
+    #[test]
+    fn unicode_whitespace_and_comments_skip() {
+        let src = "\u{feff}{\u{00a0}a\u{2028}:\u{3000}1, // c\n b: [true, null]}";
+        assert_eq!(get_ok(src, &["a"]).unwrap().raw(), "1");
+        assert_eq!(
+            get_ok(src, &["b", "0"]).unwrap().as_bool().unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            get_ok(src, &[]).unwrap().to_value().unwrap(),
+            crate::from_str(src).unwrap()
+        );
+    }
+
     /// The whole range of a located value is exact: comments and
     /// whitespace around it stay outside, everything inside stays in.
     #[test]
@@ -895,6 +962,29 @@ mod tests {
         assert_eq!(get_ok(src, &["abc"]).unwrap().raw(), "1");
         assert_eq!(get_ok(src, &["plain"]).unwrap().raw(), "2");
         assert!(get_ok(src, &["a"]).is_none());
+    }
+
+    /// SWAR whitespace skipping handles runs crossing its word boundaries
+    /// and stops on illegal control bytes.
+    #[test]
+    fn whitespace_runs_skip() {
+        for gap in [
+            "",
+            " ",
+            "\t",
+            " \n\t",
+            "       ",
+            "        ",
+            " \t\r\n \t\r\n \t\r\n ",
+        ] {
+            let src = format!("{{a{gap}:{gap}1,{gap}b:[{gap}2{gap},]}}");
+            assert_eq!(get_ok(&src, &["a"]).unwrap().raw(), "1", "gap {gap:?}");
+            assert_eq!(get_ok(&src, &["b", "0"]).unwrap().raw(), "2", "gap {gap:?}");
+        }
+        assert_eq!(get_err("{\x08a:1}", &[]), Error::UnexpectedChar {
+            byte: 0x08,
+            offset: 1,
+        });
     }
 
     /// The method form of descent (`value.get("a")?.get("1")`) must agree
