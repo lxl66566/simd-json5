@@ -207,20 +207,22 @@ pub(crate) fn container_counts(bytes: &[u8], index: &[u32]) -> Counts {
     } else {
         counts.truncate(index.len());
     }
-    // Open containers, (index position of the `[` / `{`, commas seen at its
-    // nesting level), packed into one u64. Valid documents nest no deeper
-    // than MAX_DEPTH; deeper garbage is ignored in the hints, which stage 2
-    // rejects anyway.
-    let mut storage = core::mem::MaybeUninit::<[u64; MAX_DEPTH]>::uninit();
-    let opens = storage.as_mut_ptr().cast::<u64>();
+    // Open containers: the counts slot of each opening and the commas seen
+    // at its nesting level, in parallel stacks. Valid documents nest no
+    // deeper than MAX_DEPTH; deeper garbage is ignored in the hints, which
+    // stage 2 rejects anyway.
+    let mut slot_storage = core::mem::MaybeUninit::<[*mut u32; MAX_DEPTH]>::uninit();
+    let open_slots = slot_storage.as_mut_ptr().cast::<*mut u32>();
+    let mut comma_storage = core::mem::MaybeUninit::<[u32; MAX_DEPTH]>::uninit();
+    let commas = comma_storage.as_mut_ptr().cast::<u32>();
     let mut depth = 0_usize;
     let counts_ptr = counts.as_mut_ptr();
     let base = index.as_ptr();
-    let mut p = base;
-    let end = base.wrapping_add(index.len());
-    while p < end {
-        // SAFETY: `p < end` stays inside the index slice.
-        let entry = unsafe { *p };
+    let len = index.len();
+    let mut i = 0_usize;
+    while i < len {
+        // SAFETY: `i < len` stays inside the index slice.
+        let entry = unsafe { *base.add(i) };
         // Stage-1 entries are always valid input positions (< bytes.len());
         // the widening cast is lossless (usize is at least 32 bits).
         let off = entry as usize;
@@ -232,41 +234,41 @@ pub(crate) fn container_counts(bytes: &[u8], index: &[u32]) -> Counts {
         let b = unsafe { *bytes.get_unchecked(off) };
         let action = CONTAINER_ACTION[b as usize];
         if action == ACTION_SKIP {
-            p = unsafe { p.add(1) };
+            i += 1;
             continue;
         }
         if action == ACTION_OPEN {
-            // SAFETY: `p` and `base` point into the same slice, so the
-            // difference is the in-range index position.
-            let at = unsafe { p.offset_from(base) }.cast_unsigned();
-            // SAFETY: `at < index.len() == counts.len()`.
-            unsafe { *counts_ptr.add(at) = 0 };
+            // SAFETY: `i < index.len() == counts.len()`.
+            let slot = unsafe { counts_ptr.add(i) };
+            // SAFETY: slot is inside `counts` as above.
+            unsafe { slot.write(0) };
             if depth < MAX_DEPTH {
-                // SAFETY: `depth < MAX_DEPTH` keeps the slot inside the
-                // array; `at <= index.len() <= u32::MAX` fits the high half.
-                unsafe { opens.add(depth).write(u64::from(at as u32) << 32) };
+                // SAFETY: `depth < MAX_DEPTH` keeps both stack slots inside
+                // the arrays.
+                unsafe {
+                    open_slots.add(depth).write(slot);
+                    commas.add(depth).write(0);
+                }
                 depth += 1;
             }
         } else if depth > 0 {
             if action == ACTION_CLOSE {
                 depth -= 1;
-                // SAFETY: the slot at `depth` was written when its opening
-                // was pushed.
-                let packed = unsafe { opens.add(depth).read() };
-                let open = (packed >> 32) as usize;
-                // SAFETY: `open < index.len() == counts.len()`.
-                unsafe { *counts_ptr.add(open) = (packed as u32) + 1 };
+                // SAFETY: the slot and comma entries at `depth` were written
+                // when their opening was pushed.
+                let (slot, comma) =
+                    unsafe { (open_slots.add(depth).read(), commas.add(depth).read()) };
+                // SAFETY: `slot` points to the opening's counts slot.
+                unsafe { slot.write(comma + 1) };
             } else {
                 // ACTION_COMMA: SAFETY as above for the top slot. `commas + 1`
-                // cannot carry into the position half: the opening itself
-                // takes one entry, so at most `u32::MAX - 1` commas can
-                // precede the close.
-                let top = unsafe { opens.add(depth - 1) };
-                let packed = unsafe { top.read() };
-                unsafe { top.write(packed.wrapping_add(1)) };
+                // cannot overflow: a closing entry follows at most
+                // `index.len() - 1` commas.
+                let top = unsafe { commas.add(depth - 1) };
+                unsafe { top.write(top.read() + 1) };
             }
         }
-        p = unsafe { p.add(1) };
+        i += 1;
     }
     Counts(counts)
 }
