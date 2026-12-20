@@ -11,7 +11,6 @@
 //! demand and borrow from the input wherever the DOM parser would.
 
 use fearless_simd::{Level, Simd, SimdBase, dispatch, prelude::*};
-use memchr::memchr2;
 
 use crate::{
     Error, Result,
@@ -180,14 +179,14 @@ fn num_token_end_simd<S: Simd>(simd: S, bytes: &[u8], mut i: usize) -> usize {
     let plus = <S::u8s as SimdBase<S>>::splat(simd, b'+');
     let minus = <S::u8s as SimdBase<S>>::splat(simd, b'-');
     let lower_e = <S::u8s as SimdBase<S>>::splat(simd, b'e');
-    let bit5 = <S::u8s as SimdBase<S>>::splat(simd, 0x20);
+    let fold_bit = <S::u8s as SimdBase<S>>::splat(simd, 0x20);
     while i + width <= bytes.len() {
         let v = load_native(simd, bytes, i);
         let mask = (v.simd_le(c9) & !v.simd_le(slash))
             | v.simd_eq(dot)
             | v.simd_eq(plus)
             | v.simd_eq(minus)
-            | (v | bit5).simd_eq(lower_e);
+            | (v | fold_bit).simd_eq(lower_e);
         let off = (!mask.to_bitmask()).trailing_zeros() as usize;
         if off >= width {
             i += width;
@@ -215,7 +214,7 @@ fn token_end_simd<S: Simd>(simd: S, bytes: &[u8], mut i: usize) -> usize {
     let slash = <S::u8s as SimdBase<S>>::splat(simd, b'/');
     let cz = <S::u8s as SimdBase<S>>::splat(simd, b'z');
     let backtick = <S::u8s as SimdBase<S>>::splat(simd, b'`');
-    let bit5 = <S::u8s as SimdBase<S>>::splat(simd, 0x20);
+    let fold_bit = <S::u8s as SimdBase<S>>::splat(simd, 0x20);
     let dollar = <S::u8s as SimdBase<S>>::splat(simd, b'$');
     let under = <S::u8s as SimdBase<S>>::splat(simd, b'_');
     let plus = <S::u8s as SimdBase<S>>::splat(simd, b'+');
@@ -224,7 +223,7 @@ fn token_end_simd<S: Simd>(simd: S, bytes: &[u8], mut i: usize) -> usize {
     let backslash = <S::u8s as SimdBase<S>>::splat(simd, b'\\');
     while i + width <= bytes.len() {
         let v = load_native(simd, bytes, i);
-        let folded = v | bit5;
+        let folded = v | fold_bit;
         let mask = (v.simd_le(c9) & !v.simd_le(slash))
             | (folded.simd_le(cz) & !folded.simd_le(backtick))
             | v.simd_eq(dollar)
@@ -251,31 +250,59 @@ fn token_end_simd<S: Simd>(simd: S, bytes: &[u8], mut i: usize) -> usize {
 
 /// End (exclusive) of the string whose opening quote is at `open`:
 /// backslashes consume the following byte, an unescaped quote closes.
-/// Stage 1's `skip_string` also tracks string cleanliness for the span
-/// table, which costs a second `memchr2` over the content; the lazy walk
-/// only needs the extent.
-#[inline]
-fn string_end(bytes: &[u8], open: usize) -> Result<usize> {
-    let quote = bytes[open];
+/// Native-width vectors scan for either special byte; a string shorter than
+/// one vector still finds its terminator in the single load over the input
+/// (the bytes after the closing quote only matter when none matched), so
+/// only an input narrower than a vector takes the scalar tail.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn string_end_simd<S: Simd>(simd: S, bytes: &[u8], open: usize, quote: u8) -> Result<usize> {
+    let width = <S::u8s as SimdBase<S>>::LEN;
+    let q = <S::u8s as SimdBase<S>>::splat(simd, quote);
+    let bs = <S::u8s as SimdBase<S>>::splat(simd, b'\\');
     let mut i = open + 1;
     loop {
-        let Some(hit) = memchr2(quote, b'\\', bytes.get(i..).unwrap_or(&[])) else {
+        if i >= bytes.len() {
+            return Err(Error::UnterminatedString { offset: open });
+        }
+        let (base, lanes) = if i + width <= bytes.len() {
+            (i, u64::MAX)
+        } else if bytes.len() >= width {
+            // Load the trailing full vector and drop lanes before `i`; the
+            // vector may cover following document bytes, whose first quote or
+            // backslash is still the terminator this string reaches first.
+            let base = bytes.len() - width;
+            (base, u64::MAX << (i - base))
+        } else {
+            let mut j = i;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if b == quote {
+                    return Ok(j + 1);
+                }
+                j += if b == b'\\' {
+                    2
+                } else {
+                    1
+                };
+            }
             return Err(Error::UnterminatedString { offset: open });
         };
-        let at = i + hit;
-        if bytes[at] == quote {
-            return Ok(at + 1);
+        let v = load_native(simd, bytes, base);
+        let hits = (v.simd_eq(q) | v.simd_eq(bs)).to_bitmask() & lanes;
+        if hits != 0 {
+            let at = base + (hits.trailing_zeros() as usize);
+            // SAFETY: `at` is an in-bounds lane of the loaded vector.
+            if unsafe { *bytes.get_unchecked(at) } == quote {
+                return Ok(at + 1);
+            }
+            i = at + 2;
+        } else if i + width <= bytes.len() {
+            i += width;
+        } else {
+            return Err(Error::UnterminatedString { offset: open });
         }
-        i = at + 2;
     }
-}
-
-/// Out-of-line wrapper for `value_end`'s string arm: inlining `string_end`
-/// into the container walk's hot loop increases register pressure on the
-/// token-heavy path for no benefit when a container holds no strings.
-#[inline(never)]
-fn string_end_in_container(bytes: &[u8], open: usize) -> Result<usize> {
-    string_end(bytes, open)
 }
 
 /// Scalar separator skipper for one-off tail checks after the root value.
@@ -309,54 +336,14 @@ fn skip_seps(bytes: &[u8], mut i: usize) -> Result<usize> {
     }
 }
 
-/// Position of the first decision point (non-separator byte) at or after
-/// `from`: ASCII whitespace, comments and Unicode whitespace are skipped.
-/// Bytes outside strings and comments that are neither separators nor
-/// token bytes are rejected with the DOM parser's stage-1 error. ASCII
-/// whitespace runs scan natively.
+/// First decision byte and its offset at or after `from`: ASCII whitespace,
+/// comments and Unicode whitespace are skipped. Bytes outside strings and
+/// comments that are neither separators nor token bytes are rejected with the
+/// DOM parser's stage-1 error. ASCII whitespace runs scan natively.
 ///
-/// Inlining is load-bearing: the walk and descent call this at every
-/// decision point.
-#[allow(clippy::inline_always)]
-#[inline(always)]
-fn skip_seps_simd<S: Simd>(simd: S, bytes: &[u8], mut i: usize) -> Result<usize> {
-    loop {
-        let Some(&b) = bytes.get(i) else {
-            return Ok(i);
-        };
-        // One class-table test covers the common stops: structural bytes,
-        // quotes and token bytes.
-        if CLASSES[b as usize] & (class::TOKEN | class::STRUCTURAL | class::DQUOTE | class::SQUOTE)
-            != 0
-        {
-            return Ok(i);
-        }
-        match b {
-            b'\t'..=b'\r' | b' ' => {
-                i += 1;
-                if let Some(&next) = bytes.get(i)
-                    && (next == b' ' || next.wrapping_sub(b'\t') <= 4)
-                {
-                    i = skip_ascii_ws_simd(simd, bytes, i);
-                }
-            },
-            b'/' => i = skip_comment(bytes, i)?,
-            b if b >= 0x80 => match decode_seq(bytes, i) {
-                // Unicode whitespace skips; every other non-ASCII sequence is
-                // an ordinary token byte and stops the scan.
-                Some((cp, len)) if is_unicode_whitespace(cp) => i += len,
-                _ => return Ok(i),
-            },
-            // Every other ASCII byte is outside the stage-1 alphabet, so it
-            // errors here exactly like the DOM parser.
-            _ => return Err(Error::UnexpectedChar { byte: b, offset: i }),
-        }
-    }
-}
-
-/// SIMD-level specialization of [`skip_seps_simd`] returning the first
-/// decision byte and its offset: the root walk matches on the returned byte
-/// directly, so each decision point pays one bounds check and one byte load.
+/// Returning the byte alongside its offset lets the walk and descent match on
+/// it directly, so each decision point pays one bounds check and one byte
+/// load. Inlining is load-bearing: every decision point calls this.
 #[allow(clippy::inline_always)]
 #[inline(always)]
 fn skip_seps_next_simd<S: Simd>(
@@ -368,6 +355,8 @@ fn skip_seps_next_simd<S: Simd>(
         let Some(&b) = bytes.get(i) else {
             return Ok(None);
         };
+        // One class-table test covers the common stops: structural bytes,
+        // quotes and token bytes.
         if CLASSES[b as usize] & (class::TOKEN | class::STRUCTURAL | class::DQUOTE | class::SQUOTE)
             != 0
         {
@@ -375,18 +364,17 @@ fn skip_seps_next_simd<S: Simd>(
         }
         match b {
             b'\t'..=b'\r' | b' ' => {
-                i += 1;
-                if let Some(&next) = bytes.get(i)
-                    && (next == b' ' || next.wrapping_sub(b'\t') <= 4)
-                {
-                    i = skip_ascii_ws_simd(simd, bytes, i);
-                }
+                i = skip_ascii_ws_simd(simd, bytes, i);
             },
             b'/' => i = skip_comment(bytes, i)?,
             b if b >= 0x80 => match decode_seq(bytes, i) {
+                // Unicode whitespace skips; every other non-ASCII sequence is
+                // an ordinary token byte and stops the scan.
                 Some((cp, len)) if is_unicode_whitespace(cp) => i += len,
                 _ => return Ok(Some((b, i))),
             },
+            // Every other ASCII byte is outside the stage-1 alphabet, so it
+            // errors here exactly like the DOM parser.
             _ => return Err(Error::UnexpectedChar { byte: b, offset: i }),
         }
     }
@@ -564,7 +552,7 @@ fn value_range_impl<S: Simd>(
             b'"' | b'\'' => {
                 let end = match stack.last_mut() {
                     Some(Open::Object { state, .. }) if *state == ObjState::KeyOrClose => {
-                        let end = string_end(bytes, i)?;
+                        let end = string_end_simd(simd, bytes, i, b)?;
                         *state = ObjState::Colon;
                         end
                     },
@@ -572,13 +560,13 @@ fn value_range_impl<S: Simd>(
                         if *after_element {
                             return Err(syntax("expected ',' or ']'", i));
                         }
-                        let end = string_end(bytes, i)?;
+                        let end = string_end_simd(simd, bytes, i, b)?;
                         *after_element = true;
                         end
                     },
                     Some(Open::Object { state, .. }) => match *state {
                         ObjState::Value => {
-                            let end = string_end(bytes, i)?;
+                            let end = string_end_simd(simd, bytes, i, b)?;
                             *state = ObjState::CommaOrClose;
                             end
                         },
@@ -587,7 +575,7 @@ fn value_range_impl<S: Simd>(
                         ObjState::KeyOrClose => unreachable!("key state matches above"),
                     },
                     None => {
-                        let end = string_end(bytes, i)?;
+                        let end = string_end_simd(simd, bytes, i, b)?;
                         return Ok((start, end));
                     },
                 };
@@ -636,15 +624,57 @@ fn value_range_impl<S: Simd>(
     }
 }
 
+/// Next byte at or after `from` that affects container extents: a quote, a
+/// bracket or a comment slash. Whitespace, separators, token bytes and
+/// non-ASCII bytes are ignored.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn next_container_special_simd<S: Simd>(
+    simd: S,
+    bytes: &[u8],
+    mut i: usize,
+) -> Option<(u8, usize)> {
+    let width = <S::u8s as SimdBase<S>>::LEN;
+    let dq = <S::u8s as SimdBase<S>>::splat(simd, b'"');
+    // Brackets and braces differ only in bit 5, and single quote and slash
+    // only in bit 3: one mask and comparison each match both members of
+    // the pair exactly.
+    let fold_bit = <S::u8s as SimdBase<S>>::splat(simd, 0x20);
+    let clear_bit3 = <S::u8s as SimdBase<S>>::splat(simd, !0x08);
+    let lc = <S::u8s as SimdBase<S>>::splat(simd, b'{');
+    let rc = <S::u8s as SimdBase<S>>::splat(simd, b'}');
+    let sq_slash = <S::u8s as SimdBase<S>>::splat(simd, b'\'');
+    while i + width <= bytes.len() {
+        let v = load_native(simd, bytes, i);
+        let folded = v | fold_bit;
+        let quote_or_slash = (v & clear_bit3).simd_eq(sq_slash);
+        let mask = v.simd_eq(dq) | quote_or_slash | folded.simd_eq(lc) | folded.simd_eq(rc);
+        let bits = mask.to_bitmask();
+        if bits != 0 {
+            let at = i + (bits.trailing_zeros() as usize);
+            // SAFETY: `at` is an in-bounds lane of the loaded vector.
+            return Some((unsafe { *bytes.get_unchecked(at) }, at));
+        }
+        i += width;
+    }
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(b, b'"' | b'\'' | b'[' | b']' | b'{' | b'}' | b'/') {
+            return Some((b, i));
+        }
+        i += 1;
+    }
+    None
+}
+
 /// End (exclusive) of the value starting at `from`, without structural
 /// re-validation: the [`value_range_impl`] root walk already accepted the
 /// document, so its member-state and alphabet checks could only repeat.
 /// Containers recorded in `ranges` return their recorded end; otherwise the
-/// scan tracks nesting depth, string extents (escape-aware) and comments,
-/// with token and whitespace extents scanned natively.
-/// Escape grammar and token spelling stay unchecked, exactly like the walk.
-/// Unreachable-on-validated-input failures still surface as errors rather
-/// than panics.
+/// scan tracks nesting depth over the bracket, quote and comment bytes,
+/// skipping string extents (escape-aware) and comments. Escape grammar and
+/// token spelling stay unchecked, exactly like the walk. Unreachable-on-
+/// validated-input failures still surface as errors rather than panics.
 #[allow(clippy::inline_always)]
 #[inline(always)]
 fn value_end_impl<S: Simd>(
@@ -663,8 +693,7 @@ fn value_end_impl<S: Simd>(
             let mut depth: usize = 1;
             let mut i = from + 1;
             loop {
-                i = skip_seps_simd(simd, bytes, i)?;
-                let Some(&b) = bytes.get(i) else {
+                let Some((b, at)) = next_container_special_simd(simd, bytes, i) else {
                     return Err(Error::UnexpectedEof {
                         offset: bytes.len(),
                     });
@@ -672,33 +701,24 @@ fn value_end_impl<S: Simd>(
                 match b {
                     b'{' | b'[' => {
                         depth += 1;
-                        i += 1;
+                        i = at + 1;
                     },
                     b'}' | b']' => {
                         depth -= 1;
-                        i += 1;
+                        i = at + 1;
                         if depth == 0 {
                             return Ok(i);
                         }
                     },
-                    b'"' | b'\'' => {
-                        i = string_end_in_container(bytes, i)?;
+                    quote @ (b'"' | b'\'') => {
+                        i = string_end_simd(simd, bytes, at, quote)?;
                     },
-                    // Separators pass through singly; token bytes
-                    // (non-ASCII included) run to their end. Every arm
-                    // advances `i`.
-                    b',' | b':' => i += 1,
-                    _ => {
-                        i = if is_num_start(b) {
-                            num_token_end_simd(simd, bytes, i)
-                        } else {
-                            token_end_simd(simd, bytes, i)
-                        };
-                    },
+                    // Validated input only uses `/` to open a comment.
+                    _ => i = skip_comment(bytes, at)?,
                 }
             }
         },
-        b'"' | b'\'' => string_end(bytes, from),
+        quote @ (b'"' | b'\'') => string_end_simd(simd, bytes, from, quote),
         _ => Ok(if is_num_start(bytes[from]) {
             num_token_end_simd(simd, bytes, from)
         } else {
@@ -1007,39 +1027,48 @@ fn object_member_impl<S: Simd>(
     key: &str,
     ranges: Option<&ContainerRanges>,
 ) -> Result<Option<(usize, usize)>> {
-    let mut i = skip_seps_simd(simd, bytes, start + 1)?;
+    let mut entry = skip_seps_next_simd(simd, bytes, start + 1)?;
     let mut found = None;
-    while i < bytes.len() && bytes[i] != b'}' {
+    while let Some((b, i)) = entry {
+        if b == b'}' {
+            break;
+        }
         // The key: stage-2 parsing gives the exact DOM spelling semantics.
-        let (key_str, key_end) = match bytes[i] {
+        let (key_str, key_end) = match b {
             b'"' | b'\'' => {
                 let (s, e) = stage2::parse_string(bytes, i)?;
                 (s, e)
             },
             _ => {
-                if matches!(bytes[i], b'+' | b'-' | b'.' | b'0'..=b'9') {
+                if matches!(b, b'+' | b'-' | b'.' | b'0'..=b'9') {
                     return Err(syntax("expected identifier or string key", i));
                 }
                 let e = token_end_simd(simd, bytes, i);
                 (stage2::parse_identifier(bytes, i, e)?, e)
             },
         };
-        i = skip_seps_simd(simd, bytes, key_end)?;
-        if bytes.get(i) != Some(&b':') {
-            return Err(syntax("expected ':'", i));
+        let Some((colon, colon_i)) = skip_seps_next_simd(simd, bytes, key_end)? else {
+            return Err(syntax("expected ':'", bytes.len()));
+        };
+        if colon != b':' {
+            return Err(syntax("expected ':'", colon_i));
         }
-        i = skip_seps_simd(simd, bytes, i + 1)?;
-        let vend = value_end_impl(simd, bytes, i, ranges)?;
+        let Some((_, value_i)) = skip_seps_next_simd(simd, bytes, colon_i + 1)? else {
+            return Err(syntax("expected value", bytes.len()));
+        };
+        let vend = value_end_impl(simd, bytes, value_i, ranges)?;
         if key_str.as_str() == key {
-            found = Some((i, vend));
+            found = Some((value_i, vend));
         }
-        i = skip_seps_simd(simd, bytes, vend)?;
         // Validated by the walk: `,` continues, `}` (possibly after a
         // trailing comma) ends the member list.
-        match bytes.get(i) {
-            Some(b',') => i = skip_seps_simd(simd, bytes, i + 1)?,
-            Some(b'}') | None => break,
-            _ => return Err(syntax("expected ',' or '}'", i)),
+        let Some((next_b, next_i)) = skip_seps_next_simd(simd, bytes, vend)? else {
+            break;
+        };
+        match next_b {
+            b',' => entry = skip_seps_next_simd(simd, bytes, next_i + 1)?,
+            b'}' => break,
+            _ => return Err(syntax("expected ',' or '}'", next_i)),
         }
     }
     Ok(found)
@@ -1057,21 +1086,26 @@ fn array_element_start_impl<S: Simd>(
     index: usize,
     ranges: Option<&ContainerRanges>,
 ) -> Result<Option<usize>> {
-    let mut i = skip_seps_simd(simd, bytes, start + 1)?;
+    let mut entry = skip_seps_next_simd(simd, bytes, start + 1)?;
     let mut n = 0;
-    while i < bytes.len() && bytes[i] != b']' {
+    while let Some((b, i)) = entry {
+        if b == b']' {
+            break;
+        }
         if n == index {
             return Ok(Some(i));
         }
         let vend = value_end_impl(simd, bytes, i, ranges)?;
         n += 1;
-        i = skip_seps_simd(simd, bytes, vend)?;
         // Validated by the walk: `,` continues, `]` (possibly after a
         // trailing comma) ends the element list.
-        match bytes.get(i) {
-            Some(b',') => i = skip_seps_simd(simd, bytes, i + 1)?,
-            Some(b']') | None => break,
-            _ => return Err(syntax("expected ',' or ']'", i)),
+        let Some((next_b, next_i)) = skip_seps_next_simd(simd, bytes, vend)? else {
+            break;
+        };
+        match next_b {
+            b',' => entry = skip_seps_next_simd(simd, bytes, next_i + 1)?,
+            b']' => break,
+            _ => return Err(syntax("expected ',' or ']'", next_i)),
         }
     }
     Ok(None)
@@ -1599,13 +1633,55 @@ mod tests {
         let mut unicode = vec![b'1'; 35];
         unicode.extend_from_slice("é".as_bytes());
         unicode.push(b']');
+        let short = b"'a\\'b'";
+        let bracket_quotes = b"\"[]{}'\"x";
+        let mut long = vec![b'"'];
+        long.extend_from_slice(&[b'a'; 35]);
+        long.extend_from_slice(b"\\'");
+        long.extend_from_slice(&[b'b'; 35]);
+        long.push(b'"');
+        let long_end = long.len();
+        long.push(b'x');
         dispatch!(level, simd => {
             assert_eq!(skip_ascii_ws_simd(simd, &ws, 0), ws_end);
             assert_eq!(num_token_end_simd(simd, &num, 0), num.len() - 1);
             assert_eq!(token_end_simd(simd, &mixed, 0), mixed.len() - 1);
             assert_eq!(token_end_simd(simd, &ident, 0), ident.len() - 1);
             assert_eq!(num_token_end_simd(simd, &unicode, 0), 37);
+            assert_eq!(string_end_simd(simd, short, 0, b'\'').unwrap(), short.len());
+            assert_eq!(string_end_simd(simd, bracket_quotes, 0, b'"').unwrap(), 7);
+            assert_eq!(string_end_simd(simd, &long, 0, b'"').unwrap(), long_end);
         });
+    }
+
+    /// Skipped container extents follow brackets through strings, escapes and
+    /// comments, matching the root walk's recorded ranges and the DOM.
+    #[test]
+    fn method_get_skips_strings_and_comments_in_containers() {
+        let src = r#"{ a: [1, "]}", /* ] {\" */ { x: ']' }, [[2]], 3 ], b: { y: [4,] } }"#;
+        let root = get_ok(src, &[]).unwrap();
+        let array = root.get("a").unwrap().unwrap();
+        assert_eq!(array.get("1").unwrap().unwrap().raw(), "\"]}\"");
+        assert_eq!(array.get("2").unwrap().unwrap().raw(), "{ x: ']' }");
+        assert_eq!(array.get("3").unwrap().unwrap().raw(), "[[2]]");
+        assert_eq!(array.get("4").unwrap().unwrap().raw(), "3");
+        assert!(array.get("5").unwrap().is_none());
+        assert_eq!(
+            root.get("b")
+                .unwrap()
+                .unwrap()
+                .get("y")
+                .unwrap()
+                .unwrap()
+                .raw(),
+            "[4,]"
+        );
+        let src = "{ a: [1, /* ] \" */ 2, // }\n 'x]' , 3] }";
+        let array = get_ok(src, &[]).unwrap().get("a").unwrap().unwrap();
+        assert_eq!(array.get("2").unwrap().unwrap().raw(), "'x]'");
+        assert_eq!(array.get("3").unwrap().unwrap().raw(), "3");
+        assert!(array.get("4").unwrap().is_none());
+        assert_eq!(get_ok(src, &["a", "2"]).unwrap().raw(), "'x]'");
     }
 
     /// Error values and offsets after long whitespace/token runs still match
