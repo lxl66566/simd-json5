@@ -791,6 +791,12 @@ fn round_verified_neg(significant: u64, magnitude: u32) -> Option<f64> {
     let bits = candidate.to_bits();
     let biased_exp = ((bits >> 52) & 0x7ff) as i32;
     let mantissa = (1_u64 << 52) | (bits & ((1_u64 << 52) - 1));
+    // An exact power of two has its lower neighbour in the next binade with
+    // half the spacing, so the symmetric rounding interval below does not
+    // apply; leave these candidates to the fallback.
+    if mantissa == 1 << 52 {
+        return None;
+    }
     let shift = 1076 - biased_exp;
     let unit = u128::from(POW10_U64[magnitude as usize]);
     let base = u128::from(2 * mantissa) * unit;
@@ -851,6 +857,12 @@ fn round_verified(significant: u64, exp: i32) -> Option<f64> {
         return None;
     }
     let mantissa = (1_u64 << 52) | (bits & ((1_u64 << 52) - 1));
+    // An exact power of two has its lower neighbour in the next binade with
+    // half the spacing, so the symmetric rounding interval below does not
+    // apply; leave these candidates to the fallback.
+    if mantissa == 1 << 52 {
+        return None;
+    }
     // candidate = mantissa * 2^e, so the midpoints between the candidate
     // and its neighbours are (2 * mantissa -+ 1) * 2^(e - 1).
     let binade_exp = biased_exp - 1023 - 52;
@@ -1220,6 +1232,55 @@ mod tests {
             "9999999999999999999e-22",
             "9007199254740993.000000000000001",
             "0.0000000000000000009007199254740993",
+        ] {
+            check(token);
+        }
+    }
+
+    /// Exact power-of-two candidates have a lower neighbour in the next
+    /// binade with half the spacing, so the symmetric interval cannot
+    /// certify them. Cover both verification paths and spellings around
+    /// the true lower midpoint.
+    #[test]
+    fn verified_rounding_power_of_two_candidates() {
+        let check = |token: &str| {
+            let expect: f64 = token.parse().unwrap();
+            match parse_num(token.as_bytes(), 0).unwrap() {
+                Num::F64(got) => assert_eq!(got.to_bits(), expect.to_bits(), "{token}"),
+                other => panic!("{token} parsed as {other:?}"),
+            }
+        };
+        // round_verified_neg: candidate 1.0 at decimal exponents -16 and -18,
+        // including just below and above its lower midpoint 1 - 2^-54.
+        for token in [
+            "0.9999999999999999",
+            "9999999999999999e-16",
+            "0.999999999999999944",
+            "0.999999999999999945",
+            "999999999999999944e-18",
+            "999999999999999945e-18",
+        ] {
+            check(token);
+        }
+        // round_verified, negative exponent past 10^19: candidate 2^-20 at
+        // decimal exponent -22, around its lower midpoint.
+        for token in [
+            "9536743164062498e-22",
+            "9536743164062499e-22",
+            "9536743164062500e-22",
+        ] {
+            check(token);
+        }
+        // round_verified, positive exponent: candidate 2^69 at decimal
+        // exponent 2, in exponent and dot+exponent spellings around its
+        // lower midpoint.
+        for token in [
+            "5902958103587056188e2",
+            "5902958103587056189e2",
+            "5902958103587056190e2",
+            "5902958103587056.188e5",
+            "5902958103587056.189e5",
+            "5902958103587056.190e5",
         ] {
             check(token);
         }
