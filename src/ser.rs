@@ -157,6 +157,13 @@ trait Sink {
         self.extend(bytes);
     }
 
+    /// Write the bytes of a formatted finite f64 (at most 24 bytes). Sinks
+    /// that know the bound skip their longer-slice copy branches.
+    #[inline]
+    fn extend_float(&mut self, bytes: &[u8]) {
+        self.extend(bytes);
+    }
+
     /// Write `bytes` as a quoted, escaped string. Returns `false` when the
     /// sink cannot write directly; the caller then appends through `push` and
     /// `extend`.
@@ -327,21 +334,34 @@ impl VecSink {
         let len = bytes.len();
         // The extra 8 bytes cover the full-word stores of `escape_byte`.
         let need = prefix + (len - prefix) * 6 + 2 + 8;
-        let mut p = self.ptr;
+        let p = self.ptr;
         if self.end.addr() - p.addr() < need {
-            self.grow(need);
-            p = self.ptr;
-            // SAFETY: the scan's speculative quote and clean prefix were lost
-            // when growth moved the allocation; write them again.
-            unsafe {
-                *p = b'"';
-                if prefix != 0 {
-                    copy_bytes(p.add(1), &bytes[..prefix]);
-                }
-            }
+            self.write_dirty_short_grow(bytes, prefix, need);
+            return;
         }
         // SAFETY: the cursor has room for the worst-case `need` bytes.
         unsafe {
+            let w = escape_short_suffix(p.add(1 + prefix), bytes, prefix);
+            *w = b'"';
+            self.ptr = w.add(1);
+        }
+    }
+
+    /// Grow fallback for [`write_dirty_short`], kept out of line so the fast
+    /// path does not preserve locals across a grow call.
+    #[cold]
+    #[inline(never)]
+    fn write_dirty_short_grow(&mut self, bytes: &[u8], prefix: usize, need: usize) {
+        self.grow(need);
+        let p = self.ptr;
+        // SAFETY: the grown allocation has room for `need` bytes; the scan's
+        // speculative quote and clean prefix were lost when growth moved the
+        // allocation.
+        unsafe {
+            *p = b'"';
+            if prefix != 0 {
+                copy_bytes(p.add(1), &bytes[..prefix]);
+            }
             let w = escape_short_suffix(p.add(1 + prefix), bytes, prefix);
             *w = b'"';
             self.ptr = w.add(1);
@@ -424,6 +444,23 @@ impl VecSink {
         }
     }
 
+    /// `bytes` comes from `zmij::Buffer::format_finite`, whose output fits the
+    /// 24-byte buffer.
+    #[inline]
+    fn extend_float(&mut self, bytes: &[u8]) {
+        let len = bytes.len();
+        debug_assert!(len <= 24);
+        if self.remaining() < len {
+            self.grow(len);
+        }
+        // SAFETY: the check above guarantees room for `bytes.len()` bytes,
+        // `bytes` cannot overlap the allocation, and `len <= 24`.
+        unsafe {
+            copy_bytes_up_to_24(self.ptr, bytes);
+            self.ptr = self.ptr.add(len);
+        }
+    }
+
     #[inline]
     fn extend_separated(&mut self, sep: u8, bytes: &[u8]) {
         let len = bytes.len() + 1;
@@ -498,14 +535,16 @@ impl VecSink {
         if self.remaining() < len {
             self.grow(len);
         }
+        debug_assert!(first.len() <= 24 && second.len() <= 24);
         // SAFETY: the check above guarantees room for the four separators and
-        // both slices, which cannot overlap the allocation.
+        // both slices, which cannot overlap the allocation; the caller passes
+        // formatted finite f64 values, which fit zmij's 24-byte buffer.
         unsafe {
             *self.ptr = sep;
             *self.ptr.add(1) = open;
-            copy_bytes(self.ptr.add(2), first);
+            copy_bytes_up_to_24(self.ptr.add(2), first);
             *self.ptr.add(2 + first.len()) = sep2;
-            copy_bytes(self.ptr.add(3 + first.len()), second);
+            copy_bytes_up_to_24(self.ptr.add(3 + first.len()), second);
             *self.ptr.add(len - 1) = close;
             self.ptr = self.ptr.add(len);
         }
@@ -704,6 +743,11 @@ impl Sink for VecSink {
         Self::extend_after_key(self, bytes);
     }
 
+    #[inline]
+    fn extend_float(&mut self, bytes: &[u8]) {
+        Self::extend_float(self, bytes);
+    }
+
     #[inline(always)]
     fn write_string(&mut self, bytes: &[u8]) -> bool {
         // Quote, clean form and the padded tail word the short-string scan
@@ -825,6 +869,11 @@ impl<S: Sink + ?Sized> Sink for &mut S {
     #[inline]
     fn extend_after_key(&mut self, bytes: &[u8]) {
         (**self).extend_after_key(bytes);
+    }
+
+    #[inline]
+    fn extend_float(&mut self, bytes: &[u8]) {
+        (**self).extend_float(bytes);
     }
 
     #[inline]
@@ -1136,7 +1185,7 @@ impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
     fn write_f64(&mut self, n: f64) {
         if n.is_finite() {
             let mut buffer = zmij::Buffer::new();
-            self.out.extend(buffer.format_finite(n).as_bytes());
+            self.out.extend_float(buffer.format_finite(n).as_bytes());
         } else {
             self.write_nonfinite(n);
         }
@@ -1569,7 +1618,7 @@ fn write_escaped_append<S: Sink + ?Sized>(out: &mut S, bytes: &[u8]) {
 
 /// Dirty strings up to this length reserve their worst-case expansion once
 /// instead of sizing the exact output first.
-const ESCAPE_DIRECT_MAX: usize = 256;
+const ESCAPE_DIRECT_MAX: usize = 512;
 
 /// Escape `bytes[from..]` to `w`, returning the advanced pointer. `bytes[..from]`
 /// is assumed already written raw directly before `w`.
@@ -1770,6 +1819,50 @@ unsafe fn copy_bytes(dst: *mut u8, src: &[u8]) {
     }
 }
 
+/// Copy `src` to `dst` for slices of at most 24 bytes, using overlapping word
+/// accesses. Formatted finite f64 values fit zmij's 24-byte buffer.
+///
+/// # Safety
+///
+/// `dst` must have room for `src.len()` bytes and must not overlap `src`;
+/// `src.len()` must be at most 24.
+#[inline(always)]
+unsafe fn copy_bytes_up_to_24(dst: *mut u8, src: &[u8]) {
+    let n = src.len();
+    let s = src.as_ptr();
+    // SAFETY: every read stays within `src` and every write within `dst`.
+    unsafe {
+        if n <= 16 {
+            if n >= 8 {
+                let head = s.cast::<u64>().read_unaligned();
+                let tail = s.add(n - 8).cast::<u64>().read_unaligned();
+                dst.cast::<u64>().write_unaligned(head);
+                dst.add(n - 8).cast::<u64>().write_unaligned(tail);
+            } else if n >= 4 {
+                let head = s.cast::<u32>().read_unaligned();
+                let tail = s.add(n - 4).cast::<u32>().read_unaligned();
+                dst.cast::<u32>().write_unaligned(head);
+                dst.add(n - 4).cast::<u32>().write_unaligned(tail);
+            } else if n >= 2 {
+                let head = s.cast::<u16>().read_unaligned();
+                let tail = s.add(n - 2).cast::<u16>().read_unaligned();
+                dst.cast::<u16>().write_unaligned(head);
+                dst.add(n - 2).cast::<u16>().write_unaligned(tail);
+            } else if n == 1 {
+                *dst = *s;
+            }
+        } else {
+            // `[0, 16)` and `[n - 8, n)` cover the whole slice.
+            let head0 = s.cast::<u64>().read_unaligned();
+            let head1 = s.add(8).cast::<u64>().read_unaligned();
+            let tail = s.add(n - 8).cast::<u64>().read_unaligned();
+            dst.cast::<u64>().write_unaligned(head0);
+            dst.add(8).cast::<u64>().write_unaligned(head1);
+            dst.add(n - 8).cast::<u64>().write_unaligned(tail);
+        }
+    }
+}
+
 /// Copy `bytes` to `w` and return the advanced pointer.
 ///
 /// # Safety
@@ -1792,28 +1885,23 @@ unsafe fn put(w: *mut u8, bytes: &[u8]) -> *mut u8 {
 /// bytes.
 #[inline]
 unsafe fn escape_short_suffix(mut w: *mut u8, bytes: &[u8], from: usize) -> *mut u8 {
-    let len = bytes.len();
-    let src = bytes.as_ptr();
-    let mut i = from;
+    let mut src = unsafe { bytes.as_ptr().add(from) };
+    let mut remaining = bytes.len() - from;
     // SAFETY: every read stays inside `bytes`; `escape_byte`'s bound covers
     // the writes.
     unsafe {
-        while i + 4 <= len {
-            w = escape_byte(w, *src.add(i));
-            w = escape_byte(w, *src.add(i + 1));
-            w = escape_byte(w, *src.add(i + 2));
-            w = escape_byte(w, *src.add(i + 3));
-            i += 4;
+        while remaining >= 4 {
+            w = escape_byte(w, *src);
+            w = escape_byte(w, *src.add(1));
+            w = escape_byte(w, *src.add(2));
+            w = escape_byte(w, *src.add(3));
+            src = src.add(4);
+            remaining -= 4;
         }
-        let rem = len - i;
-        if rem >= 2 {
-            w = escape_byte(w, *src.add(i));
-            w = escape_byte(w, *src.add(i + 1));
-            if rem == 3 {
-                w = escape_byte(w, *src.add(i + 2));
-            }
-        } else if rem == 1 {
-            w = escape_byte(w, *src.add(i));
+        while remaining > 0 {
+            w = escape_byte(w, *src);
+            src = src.add(1);
+            remaining -= 1;
         }
     }
     w
@@ -2303,7 +2391,7 @@ pub(crate) mod serde_impls {
             if len == Some(0) {
                 self.writer.out.push_separated(b'[', b']');
                 let mut seq = self.seq_compound(false);
-                seq.preclosed = true;
+                seq.phase = SeqPhase::Preclosed;
                 return Ok(seq);
             }
             self.writer.out.push(b'[');
@@ -2369,9 +2457,8 @@ pub(crate) mod serde_impls {
         fn seq_compound(self, variant: bool) -> SeqCompound<'w, PRETTY> {
             SeqCompound {
                 writer: self.writer,
-                first: true,
+                phase: SeqPhase::First,
                 variant,
-                preclosed: false,
             }
         }
 
@@ -2384,14 +2471,21 @@ pub(crate) mod serde_impls {
         }
     }
 
+    /// Progress of a sequence body. A length hint of zero writes `[]` eagerly
+    /// and reopens it when a late element arrives.
+    #[derive(Clone, Copy)]
+    enum SeqPhase {
+        Preclosed,
+        First,
+        Rest,
+    }
+
     /// Array-like containers: sequences, tuples, tuple structs and (with
     /// `variant`) externally tagged tuple variants.
     pub(crate) struct SeqCompound<'w, const PRETTY: bool> {
         writer: &'w mut Writer<VecSink, PRETTY>,
-        first: bool,
+        phase: SeqPhase,
         variant: bool,
-        /// A length hint of zero already wrote `[]`; a late element reopens it.
-        preclosed: bool,
     }
 
     impl<const PRETTY: bool> ser::SerializeSeq for SeqCompound<'_, PRETTY> {
@@ -2402,22 +2496,30 @@ pub(crate) mod serde_impls {
         where
             T: ?Sized + Serialize,
         {
-            if self.preclosed {
-                self.preclosed = false;
-                // SAFETY: `serialize_seq` wrote `]` last and nothing touched
-                // the sink since.
-                unsafe { self.writer.out.pop_last_written() };
+            match self.phase {
+                SeqPhase::Preclosed => {
+                    // SAFETY: `serialize_seq` wrote `]` last and nothing
+                    // touched the sink since.
+                    unsafe { self.writer.out.pop_last_written() };
+                    self.writer.before_item(true);
+                    self.phase = SeqPhase::Rest;
+                },
+                SeqPhase::First => {
+                    self.writer.before_item(true);
+                    self.phase = SeqPhase::Rest;
+                },
+                SeqPhase::Rest => self.writer.before_item(false),
             }
-            self.writer.before_item(self.first);
-            self.first = false;
             value.serialize(Serializer {
                 writer: self.writer,
             })
         }
 
         fn end(self) -> Result<()> {
-            if !self.preclosed {
-                self.writer.after_items(self.first, b']');
+            match self.phase {
+                SeqPhase::Preclosed => {},
+                SeqPhase::First => self.writer.after_items(true, b']'),
+                SeqPhase::Rest => self.writer.after_items(false, b']'),
             }
             self.close_variant();
             Ok(())
@@ -3196,8 +3298,8 @@ mod serde_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        CLASS_UNICODE, ESCAPE, ESCAPE_EXPANSION, HEX, SHORT_ESCAPES, copy_bytes, escape_tail,
-        escaped_len, to_vec,
+        CLASS_UNICODE, ESCAPE, ESCAPE_EXPANSION, HEX, SHORT_ESCAPES, copy_bytes,
+        copy_bytes_up_to_24, escape_tail, escaped_len, to_vec,
     };
     use crate::value::{Str, Value};
 
@@ -3290,6 +3392,25 @@ mod tests {
         }
     }
 
+    /// The 24-byte float copy helper must copy every length exactly without
+    /// touching guard bytes on either side.
+    #[test]
+    fn copy_bytes_up_to_24_copies_exact_lengths() {
+        const GUARD: u8 = 0xa5;
+        let src: Vec<u8> = (0..40u8).collect();
+        for n in 0..=24 {
+            for src_off in [0usize, 1, 7, 8] {
+                let slice = &src[src_off..src_off + n];
+                let mut dst = [GUARD; 48];
+                // SAFETY: `dst[8..]` holds at least `n` bytes and `n <= 24`.
+                unsafe { copy_bytes_up_to_24(dst.as_mut_ptr().add(8), slice) };
+                assert_eq!(&dst[8..8 + n], slice, "n={n} src_off={src_off}");
+                assert!(dst[..8].iter().all(|&b| b == GUARD));
+                assert!(dst[8 + n..].iter().all(|&b| b == GUARD));
+            }
+        }
+    }
+
     /// Serialized strings must match the byte-wise reference across every
     /// escape class, length and word alignment, including the SIMD clean path
     /// for multibyte UTF-8 and the prefix-resuming dirty path.
@@ -3311,6 +3432,12 @@ mod tests {
             cases.push(format!("{}\u{5}{}", "a".repeat(24), "b".repeat(n)));
             cases.push("é".repeat(n));
             cases.push(format!("{}x{}", "é".repeat(n), "y".repeat(n % 9)));
+        }
+        // Lengths around the direct worst-case reservation and short-suffix
+        // dispatch boundaries.
+        for n in [255, 256, 257, 511, 512, 513] {
+            cases.push(format!("{}\"", "a".repeat(n)));
+            cases.push(format!("{}\"{}", "a".repeat(n), "b".repeat(40)));
         }
         // Extreme distributions: one escape late in a long string, every byte a
         // six-byte escape.
