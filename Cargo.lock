@@ -616,7 +616,7 @@ dependencies = [
 
 [[package]]
 name = "simd-json5"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "fast-float2",
  "fearless_simd",
@@ -760,9 +760,9 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tourbillon"
-version = "0.3.1"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4889ffd4e49e7bef04fefe48e2722bde76832d5bdddd6f17550a55e72e53f631"
+checksum = "78848968fc351a55ba156f59a42c3253dfc7b2dd263ffb757322343900494ee5"
 dependencies = [
  "lexopt",
  "libc",
@@ -775,9 +775,9 @@ dependencies = [
 
 [[package]]
 name = "tourbillon-macros"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1742cf684f108b9124fe06fb1549ffe842f0333622f9f5b6282dfa08faddcf26"
+checksum = "6e1c92bffd9eb9bdff958111a2e7720cef0450ebd82b2bd32ebf5dabf699b5e0"
 dependencies = [
  "proc-macro2",
  "quote",

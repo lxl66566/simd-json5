@@ -1,6 +1,6 @@
 [package]
 name         = "simd-json5"
-version      = "0.3.2"
+version      = "0.3.3"
 edition      = "2024"
 rust-version = "1.89"
 description  = "SIMD-accelerated JSON5 parser and serializer with serde support"
@@ -42,7 +42,7 @@ serde_json    = { version = "1.0.154", features = ["float_roundtrip", "preserve_
 serde_json5   = "0.2.1"
 simd-json     = "0.19.0"
 sonic-rs      = "0.5.10"
-tourbillon    = "0.3.1"
+tourbillon    = "0.4.1"
 
 [features]
 default = ["serde"]

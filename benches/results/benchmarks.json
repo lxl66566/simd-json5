@@ -1,7 +1,7 @@
 {
-  "date": "2026-12-02",
+  "date": "2026-12-20",
   "cpu": "AMD Eng Sample: 100-000000870-32_Y",
-  "rustc": "rustc 1.102.0-nightly (5f4effd57 2026-11-13)",
+  "rustc": "rustc 1.102.0-nightly (3839a756d 2026-12-08)",
   "os": "Linux 7.2.11-zen1",
   "corpus_bytes": {
     "canada.json": 2251051,
@@ -14,361 +14,361 @@
       "benchmark": "parse",
       "corpus": "twitter.json",
       "impl": "sonic-rs",
-      "mean_ns": 287793.0,
-      "median_ns": 288105.76470588235,
-      "mad_ns": 155.49857647062885,
-      "samples": 4,
-      "mb_s": 2191.9519751529156
-    },
-    {
-      "benchmark": "parse",
-      "corpus": "twitter.json",
-      "impl": "simd-json",
-      "mean_ns": 825488.5416666666,
-      "median_ns": 825621.75,
-      "mad_ns": 1995.332499999971,
-      "samples": 4,
-      "mb_s": 764.8950624181109
+      "mean_ns": 299815.06640625,
+      "median_ns": 298954.59375,
+      "mad_ns": 3923.4229124999997,
+      "samples": 16,
+      "mb_s": 2112.4077475394206
     },
     {
       "benchmark": "parse",
       "corpus": "twitter.json",
       "impl": "simd-json5",
-      "mean_ns": 948652.0875,
-      "median_ns": 943359.3,
-      "mad_ns": 5900.154959999965,
+      "mean_ns": 786025.8333333334,
+      "median_ns": 785625.1666666667,
+      "mad_ns": 2343.2493,
       "samples": 16,
-      "mb_s": 669.43104286988
+      "mb_s": 803.8362654285302
+    },
+    {
+      "benchmark": "parse",
+      "corpus": "twitter.json",
+      "impl": "simd-json",
+      "mean_ns": 826801.3333333333,
+      "median_ns": 825886.8333333333,
+      "mad_ns": 1131.4708999999425,
+      "samples": 16,
+      "mb_s": 764.6495554980193
     },
     {
       "benchmark": "parse",
       "corpus": "twitter.json",
       "impl": "serde_json",
-      "mean_ns": 1353048.3333333335,
-      "median_ns": 1355417.0,
-      "mad_ns": 2646.688100000115,
-      "samples": 4,
-      "mb_s": 465.9186065985597
+      "mean_ns": 1369807.75,
+      "median_ns": 1366050.375,
+      "mad_ns": 3969.8468249999996,
+      "samples": 16,
+      "mb_s": 462.29188290365937
     },
     {
       "benchmark": "parse",
       "corpus": "twitter.json",
       "impl": "json5",
-      "mean_ns": 2704580.1666666665,
-      "median_ns": 2704017.5,
-      "mad_ns": 616.7615999999999,
-      "samples": 4,
-      "mb_s": 233.5465654345802
+      "mean_ns": 2752436.051724138,
+      "median_ns": 2767673.5,
+      "mad_ns": 11727.366,
+      "samples": 32,
+      "mb_s": 228.17503581979594
     },
     {
       "benchmark": "parse",
       "corpus": "twitter.json",
       "impl": "serde-json5",
-      "mean_ns": 40365204.5,
-      "median_ns": 40365796.0,
-      "mad_ns": 200683.2534,
-      "samples": 4,
-      "mb_s": 15.644780050912411
+      "mean_ns": 40238553.875,
+      "median_ns": 40058388.0,
+      "mad_ns": 253005.68999999997,
+      "samples": 16,
+      "mb_s": 15.764838065875242
     },
     {
       "benchmark": "parse",
       "corpus": "citm_catalog.json",
       "impl": "sonic-rs",
-      "mean_ns": 715082.3928571428,
-      "median_ns": 714883.7857142857,
-      "mad_ns": 2412.7197000000247,
-      "samples": 4,
-      "mb_s": 2416.062630759265
+      "mean_ns": 705052.3660714286,
+      "median_ns": 704651.8571428572,
+      "mad_ns": 1410.0584999999876,
+      "samples": 16,
+      "mb_s": 2451.1451754392187
     },
     {
       "benchmark": "parse",
       "corpus": "citm_catalog.json",
       "impl": "simd-json",
-      "mean_ns": 1716200.5555555555,
-      "median_ns": 1714723.3333333333,
-      "mad_ns": 223.37839999976987,
-      "samples": 4,
-      "mb_s": 1007.2785308417102
+      "mean_ns": 1725781.9166666667,
+      "median_ns": 1727556.6666666667,
+      "mad_ns": 4564.925399999827,
+      "samples": 16,
+      "mb_s": 999.7958581194634
     },
     {
       "benchmark": "parse",
       "corpus": "citm_catalog.json",
       "impl": "simd-json5",
-      "mean_ns": 2091931.625,
-      "median_ns": 2091592.25,
-      "mad_ns": 1737.97785,
-      "samples": 4,
-      "mb_s": 825.7842798948983
+      "mean_ns": 1743212.53125,
+      "median_ns": 1738074.0,
+      "mad_ns": 6862.58475,
+      "samples": 16,
+      "mb_s": 993.7459509779216
     },
     {
       "benchmark": "parse",
       "corpus": "citm_catalog.json",
       "impl": "serde_json",
-      "mean_ns": 2710402.0,
-      "median_ns": 2709710.75,
-      "mad_ns": 8838.5199,
-      "samples": 4,
-      "mb_s": 637.4126832541075
+      "mean_ns": 2749549.34375,
+      "median_ns": 2749513.75,
+      "mad_ns": 3981.15165,
+      "samples": 16,
+      "mb_s": 628.1852563930622
     },
     {
       "benchmark": "parse",
       "corpus": "citm_catalog.json",
       "impl": "json5",
-      "mean_ns": 5145738.428571428,
-      "median_ns": 5150271.0,
-      "mad_ns": 28861.7742,
-      "samples": 8,
-      "mb_s": 335.36177028354433
+      "mean_ns": 5301390.625000001,
+      "median_ns": 5304035.5,
+      "mad_ns": 12789.6489,
+      "samples": 16,
+      "mb_s": 325.63960026285645
     },
     {
       "benchmark": "parse",
       "corpus": "citm_catalog.json",
       "impl": "serde-json5",
-      "mean_ns": 55929546.58064516,
-      "median_ns": 55774984.0,
-      "mad_ns": 1190628.6168,
-      "samples": 32,
-      "mb_s": 30.967359847203184
+      "mean_ns": 53701784.8125,
+      "median_ns": 53769187.0,
+      "mad_ns": 260188.1457,
+      "samples": 16,
+      "mb_s": 32.122561198479715
     },
     {
       "benchmark": "parse",
       "corpus": "canada.json",
       "impl": "sonic-rs",
-      "mean_ns": 1522334.6666666667,
-      "median_ns": 1523889.3333333335,
-      "mad_ns": 7107.831499999942,
-      "samples": 4,
-      "mb_s": 1477.174851717141
+      "mean_ns": 1521411.2708333333,
+      "median_ns": 1520308.3333333335,
+      "mad_ns": 1235.2528999999424,
+      "samples": 16,
+      "mb_s": 1480.6542532490666
     },
     {
       "benchmark": "parse",
       "corpus": "canada.json",
       "impl": "simd-json",
-      "mean_ns": 4328793.5,
-      "median_ns": 4331874.5,
-      "mad_ns": 12685.866899999999,
-      "samples": 4,
-      "mb_s": 519.6482492740729
-    },
-    {
-      "benchmark": "parse",
-      "corpus": "canada.json",
-      "impl": "serde_json",
-      "mean_ns": 6143687.0,
-      "median_ns": 6146379.0,
-      "mad_ns": 1098.6065999999998,
-      "samples": 4,
-      "mb_s": 366.24018792202696
-    },
-    {
-      "benchmark": "parse",
-      "corpus": "canada.json",
-      "impl": "simd-json5",
-      "mean_ns": 6896934.375,
-      "median_ns": 6887457.5,
-      "mad_ns": 77569.632,
-      "samples": 8,
-      "mb_s": 326.83337791921036
-    },
-    {
-      "benchmark": "parse",
-      "corpus": "canada.json",
-      "impl": "json5",
-      "mean_ns": 10370797.333333332,
-      "median_ns": 10367170.5,
-      "mad_ns": 21346.4748,
-      "samples": 8,
-      "mb_s": 217.13263035463726
-    },
-    {
-      "benchmark": "parse",
-      "corpus": "canada.json",
-      "impl": "serde-json5",
-      "mean_ns": 59891195.85714285,
-      "median_ns": 59915300.0,
-      "mad_ns": 478088.0916,
-      "samples": 8,
-      "mb_s": 37.570553765065014
-    },
-    {
-      "benchmark": "parse",
-      "corpus": "json5.json5",
-      "impl": "simd-json5",
-      "mean_ns": 1189692.875,
-      "median_ns": 1189042.875,
-      "mad_ns": 562.6467,
-      "samples": 4,
-      "mb_s": 278.39113875519416
-    },
-    {
-      "benchmark": "parse",
-      "corpus": "json5.json5",
-      "impl": "json5",
-      "mean_ns": 1755124.75,
-      "median_ns": 1755067.1666666665,
-      "mad_ns": 5897.288599999943,
-      "samples": 4,
-      "mb_s": 188.60759649939325
-    },
-    {
-      "benchmark": "parse",
-      "corpus": "json5.json5",
-      "impl": "serde-json5",
-      "mean_ns": 11218197.0,
-      "median_ns": 11211191.5,
-      "mad_ns": 40330.4265,
-      "samples": 4,
-      "mb_s": 29.52576450058854
-    },
-    {
-      "benchmark": "serialize",
-      "corpus": "twitter.json",
-      "impl": "simd-json5",
-      "mean_ns": 190302.55555555556,
-      "median_ns": 190318.125,
-      "mad_ns": 200.5834249999856,
-      "samples": 4,
-      "mb_s": 3318.2020892650135
-    },
-    {
-      "benchmark": "serialize",
-      "corpus": "twitter.json",
-      "impl": "serde_json",
-      "mean_ns": 221790.9605263158,
-      "median_ns": 220513.23684210525,
-      "mad_ns": 1079.2547684210322,
-      "samples": 8,
-      "mb_s": 2863.837151200972
-    },
-    {
-      "benchmark": "serialize",
-      "corpus": "twitter.json",
-      "impl": "json5",
-      "mean_ns": 2575704.125,
-      "median_ns": 2576553.25,
-      "mad_ns": 8225.835449999999,
-      "samples": 4,
-      "mb_s": 245.10030988103972
-    },
-    {
-      "benchmark": "serialize",
-      "corpus": "twitter.json",
-      "impl": "serde-json5",
-      "mean_ns": 2697501.0,
-      "median_ns": 2696550.5,
-      "mad_ns": 3335.1086999999998,
-      "samples": 4,
-      "mb_s": 234.19327767086133
-    },
-    {
-      "benchmark": "serialize",
-      "corpus": "citm_catalog.json",
-      "impl": "serde_json",
-      "mean_ns": 321172.69444444444,
-      "median_ns": 321208.3333333333,
-      "mad_ns": 94.02155000002877,
-      "samples": 4,
-      "mb_s": 5377.207938772864
-    },
-    {
-      "benchmark": "serialize",
-      "corpus": "citm_catalog.json",
-      "impl": "simd-json5",
-      "mean_ns": 334122.45238095237,
-      "median_ns": 333273.0833333333,
-      "mad_ns": 344.08674999997123,
-      "samples": 8,
-      "mb_s": 5182.548745685783
-    },
-    {
-      "benchmark": "serialize",
-      "corpus": "citm_catalog.json",
-      "impl": "serde-json5",
-      "mean_ns": 2425093.125,
-      "median_ns": 2424116.25,
-      "mad_ns": 3394.4127,
-      "samples": 4,
-      "mb_s": 712.5087338530072
-    },
-    {
-      "benchmark": "serialize",
-      "corpus": "citm_catalog.json",
-      "impl": "json5",
-      "mean_ns": 4043055.75,
-      "median_ns": 4036353.0,
-      "mad_ns": 7664.3007,
-      "samples": 4,
-      "mb_s": 427.91202850692196
-    },
-    {
-      "benchmark": "serialize",
-      "corpus": "canada.json",
-      "impl": "serde_json",
-      "mean_ns": 2196699.1666666665,
-      "median_ns": 2197262.0,
-      "mad_ns": 11548.7127,
-      "samples": 4,
-      "mb_s": 1024.4800119421352
-    },
-    {
-      "benchmark": "serialize",
-      "corpus": "canada.json",
-      "impl": "simd-json5",
-      "mean_ns": 2331239.40625,
-      "median_ns": 2323706.75,
-      "mad_ns": 23674.156799999997,
+      "mean_ns": 4297277.625,
+      "median_ns": 4292999.5,
+      "mad_ns": 13227.7572,
       "samples": 16,
-      "mb_s": 968.7328231068744
+      "mb_s": 524.3538928900412
+    },
+    {
+      "benchmark": "parse",
+      "corpus": "canada.json",
+      "impl": "simd-json5",
+      "mean_ns": 4675646.6875,
+      "median_ns": 4690707.5,
+      "mad_ns": 87484.5195,
+      "samples": 16,
+      "mb_s": 479.8958366088698
+    },
+    {
+      "benchmark": "parse",
+      "corpus": "canada.json",
+      "impl": "serde_json",
+      "mean_ns": 6348994.907407407,
+      "median_ns": 6328638.0,
+      "mad_ns": 97429.059,
+      "samples": 64,
+      "mb_s": 355.69280467614044
+    },
+    {
+      "benchmark": "parse",
+      "corpus": "canada.json",
+      "impl": "json5",
+      "mean_ns": 10419373.875,
+      "median_ns": 10386233.5,
+      "mad_ns": 69599.9157,
+      "samples": 16,
+      "mb_s": 216.73410288724975
+    },
+    {
+      "benchmark": "parse",
+      "corpus": "canada.json",
+      "impl": "serde-json5",
+      "mean_ns": 58498752.1875,
+      "median_ns": 58515349.5,
+      "mad_ns": 302701.7007,
+      "samples": 16,
+      "mb_s": 38.46941049202825
+    },
+    {
+      "benchmark": "parse",
+      "corpus": "json5.json5",
+      "impl": "simd-json5",
+      "mean_ns": 906714.5625000001,
+      "median_ns": 906509.2,
+      "mad_ns": 2309.7425400001207,
+      "samples": 16,
+      "mb_s": 365.15790463020124
+    },
+    {
+      "benchmark": "parse",
+      "corpus": "json5.json5",
+      "impl": "json5",
+      "mean_ns": 1765527.5833333333,
+      "median_ns": 1766619.1666666667,
+      "mad_ns": 8006.534199999885,
+      "samples": 16,
+      "mb_s": 187.3742831764816
+    },
+    {
+      "benchmark": "parse",
+      "corpus": "json5.json5",
+      "impl": "serde-json5",
+      "mean_ns": 10839595.53571429,
+      "median_ns": 10843274.5,
+      "mad_ns": 26849.144699999997,
+      "samples": 32,
+      "mb_s": 30.527586477682547
+    },
+    {
+      "benchmark": "serialize",
+      "corpus": "twitter.json",
+      "impl": "simd-json5",
+      "mean_ns": 80204.5816532258,
+      "median_ns": 80183.41935483871,
+      "mad_ns": 168.78922741936145,
+      "samples": 16,
+      "mb_s": 7875.86766791944
+    },
+    {
+      "benchmark": "serialize",
+      "corpus": "twitter.json",
+      "impl": "serde_json",
+      "mean_ns": 224602.8835227273,
+      "median_ns": 224474.27272727274,
+      "mad_ns": 315.62532272730016,
+      "samples": 16,
+      "mb_s": 2813.3023545520705
+    },
+    {
+      "benchmark": "serialize",
+      "corpus": "twitter.json",
+      "impl": "serde-json5",
+      "mean_ns": 2693648.4999999995,
+      "median_ns": 2694799.25,
+      "mad_ns": 4359.95595,
+      "samples": 16,
+      "mb_s": 234.3454711886238
+    },
+    {
+      "benchmark": "serialize",
+      "corpus": "twitter.json",
+      "impl": "json5",
+      "mean_ns": 2697417.5625,
+      "median_ns": 2698198.5,
+      "mad_ns": 8585.7366,
+      "samples": 16,
+      "mb_s": 234.05023759371298
+    },
+    {
+      "benchmark": "serialize",
+      "corpus": "citm_catalog.json",
+      "impl": "simd-json5",
+      "mean_ns": 184091.2361111111,
+      "median_ns": 184006.88888888888,
+      "mad_ns": 418.4226666666403,
+      "samples": 16,
+      "mb_s": 9386.626829188763
+    },
+    {
+      "benchmark": "serialize",
+      "corpus": "citm_catalog.json",
+      "impl": "serde_json",
+      "mean_ns": 324079.79464285716,
+      "median_ns": 324081.0357142857,
+      "mad_ns": 755.9671500000616,
+      "samples": 16,
+      "mb_s": 5329.543569845682
+    },
+    {
+      "benchmark": "serialize",
+      "corpus": "citm_catalog.json",
+      "impl": "serde-json5",
+      "mean_ns": 2888343.037037037,
+      "median_ns": 2890227.0,
+      "mad_ns": 14527.256099999999,
+      "samples": 32,
+      "mb_s": 597.6015032729263
+    },
+    {
+      "benchmark": "serialize",
+      "corpus": "citm_catalog.json",
+      "impl": "json5",
+      "mean_ns": 4186237.4375,
+      "median_ns": 4170145.5,
+      "mad_ns": 14215.1688,
+      "samples": 16,
+      "mb_s": 414.1831502042315
+    },
+    {
+      "benchmark": "serialize",
+      "corpus": "canada.json",
+      "impl": "simd-json5",
+      "mean_ns": 1383731.85,
+      "median_ns": 1376865.75,
+      "mad_ns": 9003.644475,
+      "samples": 32,
+      "mb_s": 1634.9095763330592
+    },
+    {
+      "benchmark": "serialize",
+      "corpus": "canada.json",
+      "impl": "serde_json",
+      "mean_ns": 2062804.6379310342,
+      "median_ns": 2054069.0,
+      "mad_ns": 20462.1039,
+      "samples": 32,
+      "mb_s": 1095.8984337916593
     },
     {
       "benchmark": "serialize",
       "corpus": "canada.json",
       "impl": "serde-json5",
-      "mean_ns": 7073952.777777779,
-      "median_ns": 7064105.0,
-      "mad_ns": 30376.9914,
-      "samples": 32,
-      "mb_s": 318.66046724956664
+      "mean_ns": 7140530.625,
+      "median_ns": 7104617.0,
+      "mad_ns": 36563.139899999995,
+      "samples": 16,
+      "mb_s": 316.84339915860346
     },
     {
       "benchmark": "serialize",
       "corpus": "canada.json",
       "impl": "json5",
-      "mean_ns": 20511429.0,
-      "median_ns": 20509553.0,
-      "mad_ns": 79159.7205,
-      "samples": 4,
-      "mb_s": 109.75621945539233
+      "mean_ns": 21314544.624999996,
+      "median_ns": 21274785.5,
+      "mad_ns": 88591.28039999999,
+      "samples": 16,
+      "mb_s": 105.80839933732823
     },
     {
       "benchmark": "serialize",
       "corpus": "json5.json5",
       "impl": "simd-json5",
-      "mean_ns": 184359.4347826087,
-      "median_ns": 183640.30434782608,
-      "mad_ns": 924.1754869565048,
-      "samples": 8,
-      "mb_s": 1802.540031588216
+      "mean_ns": 102564.21022727274,
+      "median_ns": 102271.68181818182,
+      "mad_ns": 434.3175613636393,
+      "samples": 16,
+      "mb_s": 3236.663308113816
     },
     {
       "benchmark": "serialize",
       "corpus": "json5.json5",
       "impl": "serde-json5",
-      "mean_ns": 920768.9,
-      "median_ns": 920593.5,
-      "mad_ns": 2777.6511,
-      "samples": 4,
-      "mb_s": 359.57129829832604
+      "mean_ns": 952298.1875,
+      "median_ns": 949139.3999999999,
+      "mad_ns": 3940.7507999999134,
+      "samples": 16,
+      "mb_s": 348.75698975303317
     },
     {
       "benchmark": "serialize",
       "corpus": "json5.json5",
       "impl": "json5",
-      "mean_ns": 1146338.9166666667,
-      "median_ns": 1146918.25,
-      "mad_ns": 241.66379999999998,
-      "samples": 4,
-      "mb_s": 288.61603693201323
+      "mean_ns": 1175614.90625,
+      "median_ns": 1175387.125,
+      "mad_ns": 1442.9404499999998,
+      "samples": 16,
+      "mb_s": 281.6255112544303
     }
   ]
 }

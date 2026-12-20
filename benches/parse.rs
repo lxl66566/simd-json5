@@ -42,9 +42,8 @@ fn id(op: &str, corpus: &str, implementation: &str) -> String {
 /// Group the spec by operation and declare the whole corpus as its
 /// per-iteration throughput volume.
 fn grouped(spec: BenchSpec, op: &str, bytes: usize) -> BenchSpec {
-    let mut spec = spec.throughput(Throughput::BytesDecimal(bytes as u64));
-    spec.group = op.split('/').map(str::to_owned).collect();
-    spec
+    spec.throughput(Throughput::BytesDecimal(bytes as u64))
+        .group(op.split('/'))
 }
 
 fn main() {

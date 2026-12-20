@@ -4,25 +4,25 @@ A fast, SIMD-accelerated JSON5 parser and serializer for Rust, with optional ser
 
 ## Benchmarks
 
-simd-json5 is the fastest JSON5 implementation on every corpus: 1.5-2.9x faster than `json5` and 8.7-43x faster than `serde-json5`. Against `serde_json` it parses up to 1.4x faster (behind on `canada.json`) and serializes on par (ahead on `twitter.json`); the SIMD specialists `simd-json` and `sonic-rs` stay ahead on most strict-JSON input (up to ~4.5x).
+simd-json5 is the fastest JSON5 implementation on every corpus: 1.9-3.5x faster than `json5` and 12-51x faster than `serde-json5`. Against `serde_json` it parses 1.3-1.7x faster and serializes 1.5-2.8x faster; `sonic-rs` stays 2.5-3.1x ahead on strict-JSON input, while `simd-json` is level to 1.1x ahead.
 
 Parse throughput, decimal MB/s, higher is better:
 
 | Corpus            | simd-json5 | json5 | serde-json5 | serde_json | simd-json | sonic-rs |
 | ----------------- | ---------: | ----: | ----------: | ---------: | --------: | -------: |
-| twitter.json      |    **669** |   234 |          16 |        466 |       765 |     2192 |
-| citm_catalog.json |    **826** |   335 |          31 |        637 |      1007 |     2416 |
-| canada.json       |    **327** |   217 |          38 |        366 |       520 |     1477 |
-| json5.json5       |    **278** |   189 |          30 |          - |         - |        - |
+| twitter.json      |    **804** |   228 |          16 |        462 |       765 |     2112 |
+| citm_catalog.json |    **994** |   326 |          32 |        628 |      1000 |     2451 |
+| canada.json       |    **480** |   217 |          38 |        356 |       524 |     1481 |
+| json5.json5       |    **365** |   187 |          31 |          - |         - |        - |
 
 Serialization throughput, decimal MB/s, higher is better:
 
 | Corpus            | simd-json5 | json5 | serde-json5 | serde_json |
 | ----------------- | ---------: | ----: | ----------: | ---------: |
-| twitter.json      |   **3318** |   245 |         234 |       2864 |
-| citm_catalog.json |       5183 |   428 |         713 |   **5377** |
-| canada.json       |        969 |   110 |         319 |   **1024** |
-| json5.json5       |   **1803** |   289 |         360 |          - |
+| twitter.json      |   **7876** |   234 |         234 |       2813 |
+| citm_catalog.json |   **9387** |   414 |         598 |       5330 |
+| canada.json       |   **1635** |   106 |         317 |       1096 |
+| json5.json5       |   **3237** |   282 |         349 |          - |
 
 Reproduce with `uv run benches/report.py --run`; `cargo bench --bench parse --bench serialize` runs the full tourbillon suites.
 
