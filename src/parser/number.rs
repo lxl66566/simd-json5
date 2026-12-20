@@ -389,35 +389,50 @@ fn parse_decimal(s: &[u8], neg: bool, offset: usize) -> Result<(Num, usize)> {
     let mut i = 0;
     let mut acc: u64 = 0;
     let mut overflow = false;
-    loop {
-        if s.len() - i >= 8 {
-            let word = u64::from_le_bytes(s[i..i + 8].try_into().unwrap());
-            let (v, count) = leading_digits(word);
-            if count == 0 {
-                break;
-            }
-            if !overflow {
-                match acc.checked_mul(POW10[count]).and_then(|a| a.checked_add(v)) {
-                    Some(a) => acc = a,
-                    None => overflow = true,
-                }
-            }
-            i += count;
-            if count < 8 {
-                break;
-            }
-        } else if i < s.len() && s[i].is_ascii_digit() {
-            if !overflow {
-                let v = u64::from(s[i] - b'0');
-                if let Some(a) = acc.checked_mul(10).and_then(|a| a.checked_add(v)) {
-                    acc = a;
+    // The first batch starts from zero, so it never needs the overflow check;
+    // a partial batch already ends the integer part.
+    if s.len() >= 8 {
+        let word = u64::from_le_bytes(s[..8].try_into().unwrap());
+        let (v, count) = leading_digits(word);
+        acc = v;
+        i = count;
+        if count == 8 {
+            loop {
+                if s.len() - i >= 8 {
+                    let word = u64::from_le_bytes(s[i..i + 8].try_into().unwrap());
+                    let (v, count) = leading_digits(word);
+                    if count == 0 {
+                        break;
+                    }
+                    if !overflow {
+                        match acc.checked_mul(POW10[count]).and_then(|a| a.checked_add(v)) {
+                            Some(a) => acc = a,
+                            None => overflow = true,
+                        }
+                    }
+                    i += count;
+                    if count < 8 {
+                        break;
+                    }
+                } else if i < s.len() && s[i].is_ascii_digit() {
+                    if !overflow {
+                        let v = u64::from(s[i] - b'0');
+                        if let Some(a) = acc.checked_mul(10).and_then(|a| a.checked_add(v)) {
+                            acc = a;
+                        } else {
+                            overflow = true;
+                        }
+                    }
+                    i += 1;
                 } else {
-                    overflow = true;
+                    break;
                 }
             }
+        }
+    } else {
+        while i < s.len() && s[i].is_ascii_digit() {
+            acc = acc * 10 + u64::from(s[i] - b'0');
             i += 1;
-        } else {
-            break;
         }
     }
     let int_digits = i;
@@ -434,30 +449,35 @@ fn parse_decimal(s: &[u8], neg: bool, offset: usize) -> Result<(Num, usize)> {
         // budget the batch multiply-add needs no overflow check; past the
         // budget the digits are only counted and `overflow` sends the value
         // to the slow path.
-        let mut budget: isize = if !overflow && int_digits <= 19 {
-            // In range: the fast state implies int_digits <= 19.
+        // Overflow starts at the 20th integer digit, so `int_digits <= 19`
+        // already implies `!overflow`.
+        let mut budget: isize = if int_digits <= 19 {
             (19 - int_digits).cast_signed()
         } else {
             -1
         };
         let mut hit_non_digit = false;
-        while i + 8 <= s.len() {
-            let word = u64::from_le_bytes(s[i..i + 8].try_into().unwrap());
-            let (v, count) = leading_digits(word);
-            if count == 0 {
-                hit_non_digit = true;
-                break;
-            }
-            if count.cast_signed() <= budget {
-                acc = acc * POW10[count] + v;
-                budget -= count.cast_signed();
-            } else {
-                budget = -1;
-            }
-            i += count;
-            if count < 8 {
-                hit_non_digit = true;
-                break;
+        if s.len() >= 8 {
+            let limit = s.len() - 8;
+            while i <= limit {
+                // SAFETY: `i <= limit = s.len() - 8`, so 8 bytes are readable.
+                let word = unsafe { s.as_ptr().add(i).cast::<u64>().read_unaligned() };
+                let (v, count) = leading_digits(u64::from_le(word));
+                if count == 0 {
+                    hit_non_digit = true;
+                    break;
+                }
+                if count.cast_signed() <= budget {
+                    acc = acc * POW10[count] + v;
+                    budget -= count.cast_signed();
+                } else {
+                    budget = -1;
+                }
+                i += count;
+                if count < 8 {
+                    hit_non_digit = true;
+                    break;
+                }
             }
         }
         if !hit_non_digit {
@@ -556,7 +576,12 @@ fn parse_decimal(s: &[u8], neg: bool, offset: usize) -> Result<(Num, usize)> {
             // the rounding interval of the candidate f64 and the slow path
             // handles the rare near-midpoint cases.
             let exp = i32::try_from(dec_exp).expect("dec_exp in [-22, 22]");
-            if let Some(q) = round_verified(acc, exp) {
+            let rounded = if (-19..0).contains(&exp) {
+                round_verified_neg(acc, exp.unsigned_abs())
+            } else {
+                round_verified(acc, exp)
+            };
+            if let Some(q) = rounded {
                 return Ok((Num::F64(signed(neg, q)), i));
             }
         }
@@ -690,6 +715,107 @@ fn cmp_shifted(a: u128, b: u128, shift: u32) -> Ordering {
     }
 }
 
+/// Verify a shifted candidate significand against its rounding interval:
+/// `scaled` and `base` are twice the candidate significand in a common
+/// integer domain, and `unit` is the half-width of the interval. Ties round
+/// to the even significand.
+#[inline]
+fn verify_scaled(
+    significant: u64,
+    candidate: f64,
+    mantissa: u64,
+    scaled: u128,
+    base: u128,
+    unit: u128,
+) -> Option<f64> {
+    if scaled > base {
+        let diff = scaled - base;
+        if diff > unit {
+            return step_toward(significant, candidate, true);
+        }
+        if diff == unit {
+            return if mantissa & 1 == 0 {
+                Some(candidate)
+            } else {
+                Some(step(candidate, true))
+            };
+        }
+    } else {
+        let diff = base - scaled;
+        if diff > unit {
+            return step_toward(significant, candidate, false);
+        }
+        if diff == unit {
+            return if mantissa & 1 == 0 {
+                Some(candidate)
+            } else {
+                Some(step(candidate, false))
+            };
+        }
+    }
+    Some(candidate)
+}
+
+/// Negative-exponent counterpart of [`round_verified`] for magnitudes up to
+/// 19, where the power of ten fits u64 and the raw mantissa shifts into its
+/// verification domain without the positive-exponent product.
+#[allow(clippy::cast_precision_loss)] // the rounded candidate is the point
+fn round_verified_neg(significant: u64, magnitude: u32) -> Option<f64> {
+    debug_assert!((1..=19).contains(&magnitude));
+    let scale = POW10_F64[magnitude as usize];
+    let candidate = (significant as f64) / scale;
+    let bits = candidate.to_bits();
+    let biased_exp = ((bits >> 52) & 0x7ff) as i32;
+    if biased_exp == 0 || biased_exp == 0x7ff {
+        return None;
+    }
+    let mantissa = (1_u64 << 52) | (bits & ((1_u64 << 52) - 1));
+    let shift = 1076 - biased_exp;
+    let unit = u128::from(POW10_U64[magnitude as usize]);
+    let base = u128::from(2 * mantissa) * unit;
+    if shift >= 0 {
+        let sh = shift.unsigned_abs();
+        // `significant` fits u64, so the shift stays inside u128 exactly
+        // when it does not move significant bits past bit 127.
+        if sh > 64 + significant.leading_zeros() {
+            return step_toward(significant, candidate, true);
+        }
+        let scaled = if sh < 64 {
+            let lo = significant << sh;
+            let hi = if sh == 0 {
+                0
+            } else {
+                significant >> (64 - sh)
+            };
+            (u128::from(hi) << 64) | u128::from(lo)
+        } else {
+            u128::from(significant << (sh - 64)) << 64
+        };
+        verify_scaled(significant, candidate, mantissa, scaled, base, unit)
+    } else {
+        let sh = shift.unsigned_abs();
+        let lower_b = base - unit;
+        let upper_b = base + unit;
+        let lhs = u128::from(significant);
+        let lower = cmp_shifted(lhs, lower_b, sh);
+        if lower == Ordering::Less {
+            return step_toward(significant, candidate, false);
+        }
+        let upper = cmp_shifted(lhs, upper_b, sh);
+        if upper == Ordering::Greater {
+            return step_toward(significant, candidate, true);
+        }
+        if lower == Ordering::Equal || upper == Ordering::Equal {
+            return if mantissa & 1 == 0 {
+                Some(candidate)
+            } else {
+                Some(step(candidate, upper == Ordering::Equal))
+            };
+        }
+        Some(candidate)
+    }
+}
+
 /// Correctly round `significant * 10^exp` to f64 for a `significant` above
 /// 2^53 and an `exp` in [-22, 22], or `None` when the candidate cannot be
 /// certified and the caller must fall back to `fast_float2`.
@@ -719,76 +845,67 @@ fn round_verified(significant: u64, exp: i32) -> Option<f64> {
     // and its neighbours are (2 * mantissa -+ 1) * 2^(e - 1).
     let binade_exp = biased_exp - 1023 - 52;
     let shift = 1 - binade_exp;
-    // Compare significant * 10^exp * 2^shift with 2 * mantissa -+ 1:
-    // - exp < 0: significant * 2^shift vs 10^-exp * (2 * mantissa -+ 1);
-    // - exp >= 0: significant * 10^exp * 2^shift vs 2 * mantissa -+ 1 (fallback if that product
-    //   outgrows u128).
-    let (lhs, unit, base) = if exp >= 0 {
+    // Scale the exact value into the candidate's integer domain: `base` is
+    // twice the candidate significand times the power of ten and `unit` is
+    // the half-width of its rounding interval:
+    // - exp < 0: significant * 2^shift against 10^-exp * (2 * mantissa -+ 1);
+    // - exp >= 0: significant * 10^exp * 2^shift against 2 * mantissa -+ 1 (fallback if that
+    //   product outgrows u128).
+    let (lhs, base, unit) = if exp >= 0 {
         let scale_u128 = POW10_U128[magnitude as usize];
         let lhs = u128::from(significant).checked_mul(scale_u128)?;
-        (lhs, 1_u128, u128::from(2 * mantissa))
+        (lhs, u128::from(2 * mantissa), 1_u128)
     } else if magnitude <= 19 {
         // Both factors fit u64, so the multiply narrows to a 64x64->128.
         let unit = u128::from(POW10_U64[magnitude as usize]);
         (
             u128::from(significant),
-            unit,
             u128::from(2 * mantissa) * unit,
+            unit,
         )
     } else {
         let unit = POW10_U128[magnitude as usize];
         (
             u128::from(significant),
-            unit,
             unit * u128::from(2 * mantissa),
+            unit,
         )
     };
-    // Both bounds fit u128: unit < 2^74 and 2 * mantissa + 1 < 2^54.
-    let lower_b = base - unit;
-    let upper_b = base + unit;
     if shift >= 0 {
         let sh = shift.unsigned_abs();
-        let overflows = if exp >= 0 {
-            sh >= 128 || 128 - lhs.leading_zeros() + sh > 128
+        let overflows = if exp < 0 && magnitude <= 19 {
+            // lhs is `significant` (fits u64); shifts up to 64 always fit
+            // u128.
+            sh > 64 && u64::from(sh - 64) > u64::from(significant.leading_zeros())
         } else {
-            // lhs is `significant` (fits u64).
-            sh > 64 + significant.leading_zeros()
+            sh >= 128 || 128 - lhs.leading_zeros() + sh > 128
         };
         if overflows {
-            // The shifted value exceeds u128::MAX >= upper_b: above the
+            // The shifted value exceeds u128::MAX >= base + unit: above the
             // candidate's rounding interval, so only the next f64 up wins.
             return step_toward(significant, candidate, true);
         }
         let scaled = lhs << sh;
-        if scaled < lower_b || scaled > upper_b {
-            return step_toward(significant, candidate, scaled > upper_b);
-        }
-        if scaled == lower_b || scaled == upper_b {
-            // An exact midpoint rounds to the even significand.
-            return if mantissa & 1 == 0 {
-                Some(candidate)
-            } else {
-                Some(step(candidate, scaled == upper_b))
-            };
-        }
-    } else {
-        let sh = shift.unsigned_abs();
-        let lower = cmp_shifted(lhs, lower_b, sh);
-        if lower == Ordering::Less {
-            return step_toward(significant, candidate, false);
-        }
-        let upper = cmp_shifted(lhs, upper_b, sh);
-        if upper == Ordering::Greater {
-            return step_toward(significant, candidate, true);
-        }
-        if lower == Ordering::Equal || upper == Ordering::Equal {
-            // An exact midpoint rounds to the even significand.
-            return if mantissa & 1 == 0 {
-                Some(candidate)
-            } else {
-                Some(step(candidate, upper == Ordering::Equal))
-            };
-        }
+        return verify_scaled(significant, candidate, mantissa, scaled, base, unit);
+    }
+    let sh = shift.unsigned_abs();
+    let lower_b = base - unit;
+    let upper_b = base + unit;
+    let lower = cmp_shifted(lhs, lower_b, sh);
+    if lower == Ordering::Less {
+        return step_toward(significant, candidate, false);
+    }
+    let upper = cmp_shifted(lhs, upper_b, sh);
+    if upper == Ordering::Greater {
+        return step_toward(significant, candidate, true);
+    }
+    if lower == Ordering::Equal || upper == Ordering::Equal {
+        // An exact midpoint rounds to the even significand.
+        return if mantissa & 1 == 0 {
+            Some(candidate)
+        } else {
+            Some(step(candidate, upper == Ordering::Equal))
+        };
     }
     Some(candidate)
 }
