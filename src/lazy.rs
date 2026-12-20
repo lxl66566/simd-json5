@@ -143,6 +143,19 @@ fn load_native<S: Simd>(simd: S, bytes: &[u8], at: usize) -> S::u8s {
 #[allow(clippy::inline_always)]
 #[inline(always)]
 fn skip_ascii_ws_simd<S: Simd>(simd: S, bytes: &[u8], mut i: usize) -> usize {
+    // A single space is the common separator in pretty-printed output;
+    // stop before the vector scanner when a non-whitespace byte follows.
+    if bytes[i] == b' ' {
+        let next = i + 1;
+        if next == bytes.len() {
+            return next;
+        }
+        // SAFETY: `next < bytes.len()` avoids the bounds check.
+        let b = unsafe { *bytes.get_unchecked(next) };
+        if b != b' ' && b.wrapping_sub(b'\t') > 4 {
+            return next;
+        }
+    }
     let width = <S::u8s as SimdBase<S>>::LEN;
     let space = <S::u8s as SimdBase<S>>::splat(simd, b' ');
     let lo = <S::u8s as SimdBase<S>>::splat(simd, 0x08);
@@ -261,48 +274,60 @@ fn string_end_simd<S: Simd>(simd: S, bytes: &[u8], open: usize, quote: u8) -> Re
     let q = <S::u8s as SimdBase<S>>::splat(simd, quote);
     let bs = <S::u8s as SimdBase<S>>::splat(simd, b'\\');
     let mut i = open + 1;
-    loop {
-        if i >= bytes.len() {
-            return Err(Error::UnterminatedString { offset: open });
-        }
-        let (base, lanes) = if i + width <= bytes.len() {
-            (i, u64::MAX)
-        } else if bytes.len() >= width {
-            // Load the trailing full vector and drop lanes before `i`; the
-            // vector may cover following document bytes, whose first quote or
-            // backslash is still the terminator this string reaches first.
-            let base = bytes.len() - width;
-            (base, u64::MAX << (i - base))
-        } else {
-            let mut j = i;
-            while j < bytes.len() {
-                let b = bytes[j];
-                if b == quote {
-                    return Ok(j + 1);
-                }
-                j += if b == b'\\' {
-                    2
-                } else {
-                    1
-                };
-            }
-            return Err(Error::UnterminatedString { offset: open });
-        };
-        let v = load_native(simd, bytes, base);
-        let hits = (v.simd_eq(q) | v.simd_eq(bs)).to_bitmask() & lanes;
+    // Full-width vectors cover the common string without per-lane masking.
+    while i + width <= bytes.len() {
+        let v = load_native(simd, bytes, i);
+        let hits = (v.simd_eq(q) | v.simd_eq(bs)).to_bitmask();
         if hits != 0 {
+            let at = i + (hits.trailing_zeros() as usize);
+            // SAFETY: `at` is an in-bounds lane of the loaded vector.
+            if unsafe { *bytes.get_unchecked(at) } == quote {
+                return Ok(at + 1);
+            }
+            i = at + 2;
+        } else {
+            i += width;
+        }
+    }
+    if i >= bytes.len() {
+        return Err(Error::UnterminatedString { offset: open });
+    }
+    if bytes.len() >= width {
+        // Load the trailing full vector and drop lanes before `i`; the
+        // vector may cover following document bytes, whose first quote or
+        // backslash is still the terminator this string reaches first.
+        let base = bytes.len() - width;
+        loop {
+            let v = load_native(simd, bytes, base);
+            let lanes = u64::MAX << (i - base);
+            let hits = (v.simd_eq(q) | v.simd_eq(bs)).to_bitmask() & lanes;
+            if hits == 0 {
+                return Err(Error::UnterminatedString { offset: open });
+            }
             let at = base + (hits.trailing_zeros() as usize);
             // SAFETY: `at` is an in-bounds lane of the loaded vector.
             if unsafe { *bytes.get_unchecked(at) } == quote {
                 return Ok(at + 1);
             }
             i = at + 2;
-        } else if i + width <= bytes.len() {
-            i += width;
-        } else {
-            return Err(Error::UnterminatedString { offset: open });
+            if i >= bytes.len() {
+                return Err(Error::UnterminatedString { offset: open });
+            }
         }
     }
+    let mut j = i;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if b == quote {
+            return Ok(j + 1);
+        }
+        j += if b == b'\\' {
+            2
+        } else {
+            1
+        };
+    }
+    Err(Error::UnterminatedString { offset: open })
 }
 
 /// Scalar separator skipper for one-off tail checks after the root value.
@@ -624,39 +649,12 @@ fn value_range_impl<S: Simd>(
     }
 }
 
-/// Next byte at or after `from` that affects container extents: a quote, a
-/// bracket or a comment slash. Whitespace, separators, token bytes and
-/// non-ASCII bytes are ignored.
+/// Next byte at or after `from` in the scalar tail that affects container
+/// extents: a quote, a bracket or a comment slash. Whitespace, separators,
+/// token bytes and non-ASCII bytes are ignored.
 #[allow(clippy::inline_always)]
 #[inline(always)]
-fn next_container_special_simd<S: Simd>(
-    simd: S,
-    bytes: &[u8],
-    mut i: usize,
-) -> Option<(u8, usize)> {
-    let width = <S::u8s as SimdBase<S>>::LEN;
-    let dq = <S::u8s as SimdBase<S>>::splat(simd, b'"');
-    // Brackets and braces differ only in bit 5, and single quote and slash
-    // only in bit 3: one mask and comparison each match both members of
-    // the pair exactly.
-    let fold_bit = <S::u8s as SimdBase<S>>::splat(simd, 0x20);
-    let clear_bit3 = <S::u8s as SimdBase<S>>::splat(simd, !0x08);
-    let lc = <S::u8s as SimdBase<S>>::splat(simd, b'{');
-    let rc = <S::u8s as SimdBase<S>>::splat(simd, b'}');
-    let sq_slash = <S::u8s as SimdBase<S>>::splat(simd, b'\'');
-    while i + width <= bytes.len() {
-        let v = load_native(simd, bytes, i);
-        let folded = v | fold_bit;
-        let quote_or_slash = (v & clear_bit3).simd_eq(sq_slash);
-        let mask = v.simd_eq(dq) | quote_or_slash | folded.simd_eq(lc) | folded.simd_eq(rc);
-        let bits = mask.to_bitmask();
-        if bits != 0 {
-            let at = i + (bits.trailing_zeros() as usize);
-            // SAFETY: `at` is an in-bounds lane of the loaded vector.
-            return Some((unsafe { *bytes.get_unchecked(at) }, at));
-        }
-        i += width;
-    }
+fn next_container_special(bytes: &[u8], mut i: usize) -> Option<(u8, usize)> {
     while i < bytes.len() {
         let b = bytes[i];
         if matches!(b, b'"' | b'\'' | b'[' | b']' | b'{' | b'}' | b'/') {
@@ -692,29 +690,93 @@ fn value_end_impl<S: Simd>(
             // depth count replaces a stack of open kinds.
             let mut depth: usize = 1;
             let mut i = from + 1;
-            loop {
-                let Some((b, at)) = next_container_special_simd(simd, bytes, i) else {
+            let width = <S::u8s as SimdBase<S>>::LEN;
+            let dq = <S::u8s as SimdBase<S>>::splat(simd, b'"');
+            // Brackets and braces differ only in bit 5, and single quote and
+            // slash only in bit 3: one mask and comparison each match both
+            // members of the pair exactly.
+            let fold_bit = <S::u8s as SimdBase<S>>::splat(simd, 0x20);
+            let clear_bit3 = <S::u8s as SimdBase<S>>::splat(simd, !0x08);
+            let lc = <S::u8s as SimdBase<S>>::splat(simd, b'{');
+            let rc = <S::u8s as SimdBase<S>>::splat(simd, b'}');
+            let sq_slash = <S::u8s as SimdBase<S>>::splat(simd, b'\'');
+            'scan: loop {
+                // Apply every bracket bit in the loaded vector before moving
+                // on; a quote or comment slash ends the batch because its
+                // extent can cross the vector and mask later hits.
+                while i + width <= bytes.len() {
+                    let v = load_native(simd, bytes, i);
+                    let folded = v | fold_bit;
+                    let quote_or_slash = (v & clear_bit3).simd_eq(sq_slash);
+                    let special = v.simd_eq(dq) | quote_or_slash;
+                    let open = folded.simd_eq(lc);
+                    let close = folded.simd_eq(rc);
+                    let special_bits = special.to_bitmask();
+                    let open_bits = open.to_bitmask();
+                    let close_bits = close.to_bitmask();
+                    let mut bits = special_bits | open_bits | close_bits;
+                    // A bracket-only vector whose closer count cannot drain
+                    // the open depth updates the whole vector at once; the
+                    // open and close bitmasks are already decoded here.
+                    if bits != 0 && special_bits == 0 {
+                        let closes = close_bits.count_ones() as usize;
+                        if depth > closes {
+                            let opens = open_bits.count_ones() as usize;
+                            depth = depth + opens - closes;
+                            i += width;
+                            continue;
+                        }
+                    }
+                    while bits != 0 {
+                        let at = i + (bits.trailing_zeros() as usize);
+                        // SAFETY: `at` is an in-bounds lane of the loaded vector.
+                        let b = unsafe { *bytes.get_unchecked(at) };
+                        // The mask only matches brackets, quotes and `/`.
+                        // Bracket bytes are `[` and above, with bit 1 set on
+                        // openers (`{`, `[`) and clear on closers (`}`, `]`);
+                        // below `[`, bit 3 is clear on the quotes.
+                        if b >= b'[' {
+                            if b & 0x02 != 0 {
+                                depth += 1;
+                                bits &= bits - 1;
+                            } else {
+                                depth -= 1;
+                                if depth == 0 {
+                                    return Ok(at + 1);
+                                }
+                                bits &= bits - 1;
+                            }
+                        } else if b & 0x08 == 0 {
+                            i = string_end_simd(simd, bytes, at, b)?;
+                            continue 'scan;
+                        } else {
+                            // Validated input only uses `/` to open a comment.
+                            i = skip_comment(bytes, at)?;
+                            continue 'scan;
+                        }
+                    }
+                    i += width;
+                }
+                let Some((b, at)) = next_container_special(bytes, i) else {
                     return Err(Error::UnexpectedEof {
                         offset: bytes.len(),
                     });
                 };
-                match b {
-                    b'{' | b'[' => {
+                if b >= b'[' {
+                    if b & 0x02 != 0 {
                         depth += 1;
-                        i = at + 1;
-                    },
-                    b'}' | b']' => {
+                    } else {
                         depth -= 1;
-                        i = at + 1;
                         if depth == 0 {
-                            return Ok(i);
+                            return Ok(at + 1);
                         }
-                    },
-                    quote @ (b'"' | b'\'') => {
-                        i = string_end_simd(simd, bytes, at, quote)?;
-                    },
+                    }
+                    i = at + 1;
+                } else if b & 0x08 == 0 {
+                    i = string_end_simd(simd, bytes, at, b)?;
+                } else {
                     // Validated input only uses `/` to open a comment.
-                    _ => i = skip_comment(bytes, at)?,
+                    i = skip_comment(bytes, at)?;
                 }
             }
         },
@@ -1682,6 +1744,31 @@ mod tests {
         assert_eq!(array.get("3").unwrap().unwrap().raw(), "3");
         assert!(array.get("4").unwrap().is_none());
         assert_eq!(get_ok(src, &["a", "2"]).unwrap().raw(), "'x]'");
+    }
+
+    /// Method-form descent scans skipped container extents: bracket-only
+    /// vectors batch their depth change, while vectors carrying quotes,
+    /// comments or the closing bracket find the exact extents.
+    #[test]
+    fn method_get_scans_batched_container_extents() {
+        let inner = "[1, 2], ".repeat(12);
+        let src = format!("{{ a: [{inner}{{b: [3, 4]}}], c: 5 }}");
+        let root = get_ok(&src, &[]).unwrap();
+        let a = root.get("a").unwrap().unwrap();
+        assert_eq!(a.raw(), format!("[{inner}{{b: [3, 4]}}]"));
+        assert_eq!(a.get("12").unwrap().unwrap().raw(), "{b: [3, 4]}");
+        // Many closers in one vector still end at the matching bracket.
+        let deep = format!("{}1{}", "[[".repeat(20), "]]".repeat(20));
+        let src = format!("{{ x: {deep}, y: 2 }}");
+        let root = get_ok(&src, &[]).unwrap();
+        assert_eq!(root.get("x").unwrap().unwrap().raw(), deep);
+        // Quotes and comments inside the extent keep the per-lane scan.
+        let mixed = r#"[["a]b", /* } ] */ "[c", ']'], {k: "}"}]"#;
+        let src = format!("{{ x: {mixed}, y: 3 }}");
+        let root = get_ok(&src, &[]).unwrap();
+        let x = root.get("x").unwrap().unwrap();
+        assert_eq!(x.raw(), mixed);
+        assert_eq!(x.get("1").unwrap().unwrap().raw(), r#"{k: "}"}"#);
     }
 
     /// Error values and offsets after long whitespace/token runs still match
