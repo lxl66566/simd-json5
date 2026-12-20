@@ -173,6 +173,15 @@ trait Sink {
         self.push(close);
     }
 
+    /// Write `sep`, `open` and `bytes`. Sinks with a cursor fuse all three
+    /// into one reserved write; the default keeps the three-step behavior.
+    #[inline]
+    fn extend_separated_opened(&mut self, sep: u8, open: u8, bytes: &[u8]) {
+        self.push(sep);
+        self.push(open);
+        self.extend(bytes);
+    }
+
     /// Write `sep` followed by `bytes` as a quoted, escaped string. Returns
     /// `false` when the sink cannot write directly; the caller then writes
     /// `sep` and the string separately.
@@ -300,20 +309,21 @@ impl VecSink {
             };
             need
         };
-        let mut moved = false;
-        if self.remaining() < need {
+        let mut p = self.ptr;
+        if self.end.addr() - p.addr() < need {
             self.grow(need);
-            moved = true;
-        }
-        // SAFETY: the cursor has room for the worst-case `need` bytes. When
-        // growth moved the allocation the speculative quote and prefix are
-        // written again; otherwise they are already in place.
-        unsafe {
-            let p = self.ptr;
-            *p = b'"';
-            if moved && prefix != 0 {
-                copy_bytes(p.add(1), &bytes[..prefix]);
+            p = self.ptr;
+            // SAFETY: the scan's speculative quote and clean prefix were lost
+            // when growth moved the allocation; write them again.
+            unsafe {
+                *p = b'"';
+                if prefix != 0 {
+                    copy_bytes(p.add(1), &bytes[..prefix]);
+                }
             }
+        }
+        // SAFETY: the cursor has room for the worst-case `need` bytes.
+        unsafe {
             // The scan stopped at a dirty suffix: short suffixes escape
             // faster byte-wise than through the SWAR pre-scan.
             let start = p.add(1 + prefix);
@@ -327,7 +337,7 @@ impl VecSink {
                 escape_tail(start, bytes, prefix)
             };
             *w = b'"';
-            self.ptr = p.add(w.add(1).addr() - p.addr());
+            self.ptr = w.add(1);
         }
     }
 
@@ -401,6 +411,22 @@ impl VecSink {
         }
     }
 
+    #[inline]
+    fn extend_separated_opened(&mut self, sep: u8, open: u8, bytes: &[u8]) {
+        let len = bytes.len() + 2;
+        if self.remaining() < len {
+            self.grow(len);
+        }
+        // SAFETY: the check above guarantees room for the separator, the
+        // opening byte and `bytes`, and `bytes` cannot overlap the allocation.
+        unsafe {
+            *self.ptr = sep;
+            *self.ptr.add(1) = open;
+            copy_bytes(self.ptr.add(2), bytes);
+            self.ptr = self.ptr.add(len);
+        }
+    }
+
     #[inline(always)]
     fn push_after_key(&mut self, byte: u8) {
         // SAFETY: `write_key` / `write_key_separated` reserved `len + 10`
@@ -440,13 +466,36 @@ impl VecSink {
         self.write_dirty(bytes, prefix);
     }
 
+    /// Write `sep` followed by a quoted, possibly escaped string at the
+    /// cursor. The caller must have reserved at least `bytes.len() + 10` free
+    /// bytes.
+    #[inline(always)]
+    fn write_string_separated_reserved(&mut self, sep: u8, bytes: &[u8]) {
+        let len = bytes.len();
+        let p = self.ptr;
+        // SAFETY: the reservation covers the separator, the clean string and
+        // the tail slack; the dirty helper overwrites from the quote onwards.
+        unsafe {
+            *p = sep;
+            let quote = p.add(1);
+            let prefix = try_copy_clean(quote, bytes, self.clean);
+            if prefix == CLEAN_STRING {
+                self.ptr = quote.add(len + 2);
+            } else {
+                self.ptr = quote;
+                self.write_dirty(bytes, prefix);
+            }
+        }
+    }
+
     /// Write an object key and its `:` separator at the cursor. The caller
     /// must have reserved at least `bytes.len() + 10` free bytes.
     #[inline(always)]
     fn write_key_reserved(&mut self, bytes: &[u8]) {
         let len = bytes.len();
         // SAFETY: the caller reserved room for the clean write below; the
-        // dirty helper overwrites from the cursor and the pushed `:` follows it.
+        // dirty helper overwrites from the cursor and leaves enough slack for
+        // the `:` separator.
         let prefix = unsafe { try_copy_clean(self.ptr, bytes, self.clean) };
         if prefix == CLEAN_STRING {
             // SAFETY: `try_copy_clean` initialized the quoted key, and the
@@ -458,7 +507,37 @@ impl VecSink {
             return;
         }
         self.write_dirty(bytes, prefix);
-        self.push(b':');
+        // SAFETY: `write_dirty` reserves 8 bytes past the closing quote.
+        unsafe {
+            *self.ptr = b':';
+            self.ptr = self.ptr.add(1);
+        }
+    }
+
+    /// Write `sep` followed by an object key and its `:` separator at the
+    /// cursor. The caller must have reserved at least `bytes.len() + 11` free
+    /// bytes.
+    #[inline(always)]
+    fn write_key_separated_reserved(&mut self, sep: u8, bytes: &[u8]) {
+        let len = bytes.len();
+        let p = self.ptr;
+        // SAFETY: the reservation covers the separator, the clean key and
+        // its `:` plus the tail slack; the dirty helper overwrites from the
+        // quote onwards and leaves enough slack for the `:`.
+        unsafe {
+            *p = sep;
+            let quote = p.add(1);
+            let prefix = try_copy_clean(quote, bytes, self.clean);
+            if prefix == CLEAN_STRING {
+                *quote.add(len + 2) = b':';
+                self.ptr = quote.add(len + 3);
+            } else {
+                self.ptr = quote;
+                self.write_dirty(bytes, prefix);
+                *self.ptr = b':';
+                self.ptr = self.ptr.add(1);
+            }
+        }
     }
 
     fn into_vec(mut self) -> Vec<u8> {
@@ -498,6 +577,11 @@ impl Sink for VecSink {
     }
 
     #[inline]
+    fn extend_separated_opened(&mut self, sep: u8, open: u8, bytes: &[u8]) {
+        Self::extend_separated_opened(self, sep, open, bytes);
+    }
+
+    #[inline]
     fn push_after_key(&mut self, byte: u8) {
         Self::push_after_key(self, byte);
     }
@@ -526,13 +610,7 @@ impl Sink for VecSink {
         if self.remaining() < need {
             self.grow(need);
         }
-        // SAFETY: the check above guarantees room for the separator followed
-        // by the reserved string write.
-        unsafe {
-            *self.ptr = sep;
-            self.ptr = self.ptr.add(1);
-        }
-        self.write_string_reserved(bytes);
+        self.write_string_separated_reserved(sep, bytes);
         true
     }
 
@@ -557,13 +635,7 @@ impl Sink for VecSink {
         if self.remaining() < need {
             self.grow(need);
         }
-        // SAFETY: the check above reserves the separator byte and the slack
-        // `write_key_reserved` and the dirty fallback rely on.
-        unsafe {
-            *self.ptr = sep;
-            self.ptr = self.ptr.add(1);
-        }
-        Self::write_key_reserved(self, bytes);
+        self.write_key_separated_reserved(sep, bytes);
         true
     }
 }
@@ -612,6 +684,11 @@ impl<S: Sink + ?Sized> Sink for &mut S {
     #[inline]
     fn extend_separated_closed(&mut self, sep: u8, bytes: &[u8], close: u8) {
         (**self).extend_separated_closed(sep, bytes, close);
+    }
+
+    #[inline]
+    fn extend_separated_opened(&mut self, sep: u8, open: u8, bytes: &[u8]) {
+        (**self).extend_separated_opened(sep, open, bytes);
     }
 
     #[inline]
@@ -732,8 +809,13 @@ impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
                     } else {
                         match item {
                             Value::Array(sub) => {
-                                self.out.push_separated(b',', b'[');
-                                self.write_array_items(sub);
+                                if let [Value::F64(a), Value::F64(b)] = sub.as_slice() {
+                                    self.write_f64_separated_opened(*a, b',', b'[');
+                                    self.write_f64_separated_closed(*b, b',', b']');
+                                } else {
+                                    self.out.push_separated(b',', b'[');
+                                    self.write_array_items(sub);
+                                }
                             },
                             Value::Null => self.out.extend_separated(b',', b"null"),
                             Value::Bool(true) => self.out.extend_separated(b',', b"true"),
@@ -956,6 +1038,20 @@ impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
         }
     }
 
+    /// [`write_f64`] with `sep` and an opening bracket in front of the number.
+    #[inline(always)]
+    fn write_f64_separated_opened(&mut self, n: f64, sep: u8, open: u8) {
+        if n.is_finite() {
+            let mut buffer = zmij::Buffer::new();
+            self.out
+                .extend_separated_opened(sep, open, buffer.format_finite(n).as_bytes());
+        } else {
+            self.out.push(sep);
+            self.out.push(open);
+            self.write_nonfinite(n);
+        }
+    }
+
     /// JSON5 spellings for NaN and the infinities; kept out of the finite
     /// float path.
     #[cold]
@@ -1029,11 +1125,14 @@ impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
 ///
 /// Returns [`CLEAN_STRING`] with the opening quote, raw bytes and closing quote
 /// written. Otherwise returns the number of clean prefix bytes written after
-/// the opening quote, and the caller continues escaping from there.
+/// the opening quote, and the caller continues escaping from there. Dirty
+/// speculative bytes written past the prefix are overwritten by the escape
+/// writer, which never shrinks the output.
 ///
 /// # Safety
 ///
-/// `dst` must have room for `bytes.len() + 8` bytes.
+/// `dst` must have room for `bytes.len() + 9` bytes (the padded short word
+/// plus the opening quote).
 #[inline(always)]
 unsafe fn try_copy_clean(dst: *mut u8, bytes: &[u8], simd_clean: CleanFn) -> usize {
     // SAFETY: the caller reserves room for every store below.
@@ -1044,11 +1143,7 @@ unsafe fn try_copy_clean(dst: *mut u8, bytes: &[u8], simd_clean: CleanFn) -> usi
         let clean = if len >= SIMD_CLEAN_MIN {
             simd_clean(out, bytes)
         } else if len < 8 {
-            if copy_clean_short(out, bytes) {
-                CLEAN_STRING
-            } else {
-                0
-            }
+            copy_clean_short(out, bytes)
         } else {
             copy_clean_mid(out, bytes)
         };
@@ -1061,29 +1156,32 @@ unsafe fn try_copy_clean(dst: *mut u8, bytes: &[u8], simd_clean: CleanFn) -> usi
 
 /// SWAR clean scan and copy for strings shorter than one word: pad with
 /// spaces in a local word so the tail takes the same SWAR test, then store
-/// the padded word in the reserved tail slack. On dirty nothing is written.
+/// the padded word in the reserved tail slack. On dirty the first flagged
+/// byte index is returned (bytes above a true control byte can be flagged by
+/// the borrow chain, never below the first dangerous byte).
 ///
 /// # Safety
 ///
 /// `out` must have room for 8 bytes and must not overlap `bytes`.
 #[inline(always)]
-unsafe fn copy_clean_short(out: *mut u8, bytes: &[u8]) -> bool {
+unsafe fn copy_clean_short(out: *mut u8, bytes: &[u8]) -> usize {
     // SAFETY: the caller reserves the 8-byte store and `bytes.len() < 8`.
     unsafe {
         let mut chunk = [b' '; 8];
         copy_bytes(chunk.as_mut_ptr(), bytes);
-        if dangerous_mask(u64::from_le_bytes(chunk)) != 0 {
-            return false;
-        }
         out.cast::<[u8; 8]>().write_unaligned(chunk);
-        true
+        let mask = dangerous_mask(u64::from_le_bytes(chunk));
+        if mask == 0 {
+            CLEAN_STRING
+        } else {
+            (mask.trailing_zeros() as usize) >> 3
+        }
     }
 }
 
 /// SWAR clean scan and copy for 8..=15 byte strings: check the first word,
-/// then the overlapping last word. On a dirty last word the clean first word
-/// is left in `out` and 8 is returned as the clean prefix; otherwise returns
-/// [`CLEAN_STRING`].
+/// then the overlapping last word. On dirty the first flagged byte position
+/// is returned; otherwise returns [`CLEAN_STRING`].
 ///
 /// # Safety
 ///
@@ -1095,18 +1193,20 @@ unsafe fn copy_clean_mid(out: *mut u8, bytes: &[u8]) -> usize {
         let len = bytes.len();
         let src = bytes.as_ptr();
         let head = src.cast::<[u8; 8]>().read_unaligned();
-        if dangerous_mask(u64::from_le_bytes(head)) != 0 {
-            return 0;
-        }
         out.cast::<[u8; 8]>().write_unaligned(head);
+        let head_mask = dangerous_mask(u64::from_le_bytes(head));
+        if head_mask != 0 {
+            return (head_mask.trailing_zeros() as usize) >> 3;
+        }
         if len == 8 {
             return CLEAN_STRING;
         }
         let tail = src.add(len - 8).cast::<[u8; 8]>().read_unaligned();
-        if dangerous_mask(u64::from_le_bytes(tail)) != 0 {
-            return 8;
-        }
         out.add(len - 8).cast::<[u8; 8]>().write_unaligned(tail);
+        let tail_mask = dangerous_mask(u64::from_le_bytes(tail));
+        if tail_mask != 0 {
+            return len - 8 + ((tail_mask.trailing_zeros() as usize) >> 3);
+        }
         CLEAN_STRING
     }
 }
@@ -1211,11 +1311,12 @@ unsafe fn copy_clean_simd<S: Simd>(simd: S, out: *mut u8, bytes: &[u8]) -> usize
     unsafe {
         while i + width <= len {
             let v = <S::u8s as SimdBase<S>>::from_slice(simd, bytes.get_unchecked(i..i + width));
-            if (v.simd_lt(ctrl) | v.simd_eq(quote) | v.simd_eq(backslash)).to_bitmask() != 0 {
-                return i;
-            }
+            let mask = (v.simd_lt(ctrl) | v.simd_eq(quote) | v.simd_eq(backslash)).to_bitmask();
             let chunk = *v;
             ptr::copy_nonoverlapping(chunk.as_ref().as_ptr(), out.add(i), width);
+            if mask != 0 {
+                return i + mask.trailing_zeros() as usize;
+            }
             i += width;
         }
         let ctrl16 = simd.splat_u8x16(0x20);
@@ -1223,21 +1324,25 @@ unsafe fn copy_clean_simd<S: Simd>(simd: S, out: *mut u8, bytes: &[u8]) -> usize
         let backslash16 = simd.splat_u8x16(b'\\');
         while i + 16 <= len {
             let v = u8x16::from_slice(simd, bytes.get_unchecked(i..i + 16));
-            if (v.simd_lt(ctrl16) | v.simd_eq(quote16) | v.simd_eq(backslash16)).to_bitmask() != 0 {
-                return i;
-            }
+            let mask =
+                (v.simd_lt(ctrl16) | v.simd_eq(quote16) | v.simd_eq(backslash16)).to_bitmask();
             let chunk: [u8; 16] = v.into();
             ptr::copy_nonoverlapping(chunk.as_ptr(), out.add(i), 16);
+            if mask != 0 {
+                return i + mask.trailing_zeros() as usize;
+            }
             i += 16;
         }
         if i < len {
             let start = len - 16;
             let v = u8x16::from_slice(simd, bytes.get_unchecked(start..len));
-            if (v.simd_lt(ctrl16) | v.simd_eq(quote16) | v.simd_eq(backslash16)).to_bitmask() != 0 {
-                return i;
-            }
+            let mask =
+                (v.simd_lt(ctrl16) | v.simd_eq(quote16) | v.simd_eq(backslash16)).to_bitmask();
             let chunk: [u8; 16] = v.into();
             ptr::copy_nonoverlapping(chunk.as_ptr(), out.add(start), 16);
+            if mask != 0 {
+                return start + mask.trailing_zeros() as usize;
+            }
         }
     }
     CLEAN_STRING

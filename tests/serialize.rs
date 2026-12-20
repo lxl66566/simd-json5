@@ -175,6 +175,37 @@ fn compact_float_arrays_match_reference() {
     }
 }
 
+/// Nested arrays in compact output: two-float pairs take the fused
+/// `,[a,b]` fast path; non-finite pairs, empty arrays and longer numeric
+/// arrays stay on the general path.
+#[test]
+fn compact_nested_float_pairs_match_reference() {
+    let pair = |a: f64, b: f64| Value::Array(vec![Value::F64(a), Value::F64(b)]);
+    let value = Value::Array(vec![
+        Value::Array(vec![pair(1.5, -2.25), pair(0.0, 3.0)]),
+        Value::Array(vec![pair(f64::NAN, f64::INFINITY), pair(-0.0, 1e300)]),
+        Value::Array(vec![Value::Array(vec![]), pair(4.0, 5.0)]),
+        Value::Array(vec![Value::Array(vec![
+            Value::F64(1.0),
+            Value::F64(2.0),
+            Value::F64(3.0),
+        ])]),
+        Value::Array(vec![pair(1.0, 2.0), Value::I64(3)]),
+    ]);
+    let expected = "[[[1.5,-2.25],[0.0,3.0]],[[NaN,Infinity],[-0.0,1e+300]],[[],[4.0,5.0]],[[1.0,\
+                    2.0,3.0]],[[1.0,2.0],3]]";
+    assert_eq!(to_string(&value), expected);
+    assert_eq!(format!("{value}"), expected);
+    let finite = Value::Array(vec![
+        Value::Array(vec![pair(1.5, -2.25), pair(0.0, 3.0)]),
+        Value::Array(vec![pair(4.0, 5.0)]),
+    ]);
+    assert_eq!(
+        to_string(&finite),
+        serde_json::to_string(&to_serde(&finite)).unwrap()
+    );
+}
+
 #[test]
 fn scalars() {
     assert_eq!(to_string(&Value::Null), "null");
@@ -325,6 +356,27 @@ fn dirty_string_extreme_distributions() {
             Value::Str(Str::Static(s))
         );
     }
+}
+
+/// Dirty string elements written after the compact `,` separator must
+/// match `serde_json`: clean prefixes, short words and SIMD-sized
+/// strings at every escape alignment.
+#[test]
+fn compact_array_dirty_strings_match_reference() {
+    let mut items = Vec::new();
+    for len in [0usize, 1, 7, 8, 15, 16, 17, 31, 32, 40] {
+        for (pos, escape) in [(0, '"'), (len / 2, '\\'), (len.saturating_sub(1), '\n')] {
+            let mut s = "x".repeat(len);
+            s.insert(pos, escape);
+            items.push(Value::Str(s.into()));
+            items.push(Value::Str(Str::Static("plain")));
+        }
+    }
+    let value = Value::Array(items);
+    assert_eq!(
+        to_string(&value),
+        serde_json::to_string(&to_serde(&value)).unwrap()
+    );
 }
 
 #[test]
