@@ -103,6 +103,25 @@ fn string_escapes() {
     assert_eq!(ser("é\té"), "\"é\\té\"");
 }
 
+/// Clean and dirty strings at every length across the short (< 8),
+/// overlapping-word (8..15) and SIMD (>= 16) scan boundaries, with an escape
+/// at every position, must match `serde_json` byte for byte.
+#[test]
+fn string_scan_path_boundaries_match_serde_json() {
+    let ser = |s: &str| to_string(&Value::Str(Str::Static(s)));
+    for len in 0..=40 {
+        let clean = "x".repeat(len);
+        assert_eq!(ser(&clean), serde_json::to_string(&clean).unwrap());
+        for pos in 0..len {
+            for escape in ['"', '\\', '\n', '\u{1}'] {
+                let mut s = "a".repeat(len);
+                s.insert(pos, escape);
+                assert_eq!(ser(&s), serde_json::to_string(&s).unwrap(), "{s:?}");
+            }
+        }
+    }
+}
+
 /// Escapes at every alignment relative to the 8-byte SWAR words of the fast
 /// path, including multi-byte sequences straddling word boundaries.
 #[test]

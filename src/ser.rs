@@ -47,6 +47,44 @@ const SHORT_ESCAPES: [u8; 8] = *b"\x00\"\\btnfr";
 /// Hex digits for `\u00XX` escapes.
 const HEX: [u8; 16] = *b"0123456789abcdef";
 
+/// Per-byte escape output. Bytes `0..len` hold the escaped form (the raw byte
+/// for class 0), byte 7 holds `len`. [`escape_byte`] stores the whole word
+/// with one unaligned write, so the caller reserves 8 bytes of slack.
+static ESCAPE_SEQ: [u64; 256] = build_escape_seq();
+
+const fn build_escape_seq() -> [u64; 256] {
+    let mut table = [0u64; 256];
+    let mut idx = 0usize;
+    let mut byte = 0u8;
+    loop {
+        let class = ESCAPE[idx];
+        let mut bytes = [0u8; 8];
+        let len: u8 = if class == 0 {
+            bytes[0] = byte;
+            1
+        } else if class == CLASS_UNICODE {
+            bytes[0] = b'\\';
+            bytes[1] = b'u';
+            bytes[2] = b'0';
+            bytes[3] = b'0';
+            bytes[4] = HEX[idx >> 4];
+            bytes[5] = HEX[idx & 0x0f];
+            6
+        } else {
+            bytes[0] = b'\\';
+            bytes[1] = SHORT_ESCAPES[class as usize];
+            2
+        };
+        bytes[7] = len;
+        table[idx] = u64::from_le_bytes(bytes);
+        if idx == 255 {
+            break table;
+        }
+        idx += 1;
+        byte = byte.wrapping_add(1);
+    }
+}
+
 /// Class of an arbitrary C0 control byte that has no short escape.
 const CLASS_UNICODE: u8 = 8;
 
@@ -186,13 +224,16 @@ impl VecSink {
     #[cold]
     fn write_dirty(&mut self, bytes: &[u8], prefix: usize) {
         let len = bytes.len();
+        // The extra 8 bytes cover the full-word stores of `escape_byte`.
         let need = if len <= ESCAPE_DIRECT_MAX {
-            prefix + (len - prefix) * 6 + 2
+            prefix + (len - prefix) * 6 + 2 + 8
         } else {
             // Long dirty strings size the exact remaining output. A string
             // whose escaped length would overflow falls back to the append
             // path.
-            let Some(need) = escaped_len(&bytes[prefix..]).and_then(|n| n.checked_add(prefix))
+            let Some(need) = escaped_len(&bytes[prefix..])
+                .and_then(|n| n.checked_add(prefix))
+                .and_then(|n| n.checked_add(8))
             else {
                 self.write_dirty_append(bytes);
                 return;
@@ -213,7 +254,18 @@ impl VecSink {
             if moved && prefix != 0 {
                 copy_bytes(p.add(1), &bytes[..prefix]);
             }
-            let w = escape_tail(p.add(1 + prefix), bytes, prefix);
+            // The scan stopped at a dirty suffix: shorter than one SWAR
+            // word, escape it directly instead of re-testing a padded word.
+            let start = p.add(1 + prefix);
+            let w = if len - prefix < 8 {
+                let mut w = start;
+                for &b in &bytes[prefix..] {
+                    w = escape_byte(w, b);
+                }
+                w
+            } else {
+                escape_tail(start, bytes, prefix)
+            };
             *w = b'"';
             self.ptr = p.add(w.add(1).addr() - p.addr());
         }
@@ -269,9 +321,9 @@ impl Sink for VecSink {
     #[inline(always)]
     fn write_string(&mut self, bytes: &[u8]) -> bool {
         let len = bytes.len();
-        // The clean form plus one padded tail word: `try_copy_clean` writes up
-        // to `len + 8` bytes from the cursor.
-        let need = len + 8;
+        // Quote, clean form and the padded tail word the short-string scan
+        // may store after the quote.
+        let need = len + 9;
         if self.remaining() < need {
             self.grow(need);
         }
@@ -292,7 +344,7 @@ impl Sink for VecSink {
     fn write_key(&mut self, bytes: &[u8]) -> bool {
         let len = bytes.len();
         // Clean key, closing quote and `:` plus one padded tail word.
-        let need = len + 9;
+        let need = len + 10;
         if self.remaining() < need {
             self.grow(need);
         }
@@ -600,13 +652,71 @@ unsafe fn try_copy_clean(dst: *mut u8, bytes: &[u8], simd_clean: CleanFn) -> usi
         let out = dst.add(1);
         let clean = if len >= SIMD_CLEAN_MIN {
             simd_clean(out, bytes)
+        } else if len < 8 {
+            if copy_clean_short(out, bytes) {
+                CLEAN_STRING
+            } else {
+                0
+            }
         } else {
-            copy_clean_swar(out, bytes)
+            copy_clean_mid(out, bytes)
         };
         if clean == CLEAN_STRING {
             *out.add(len) = b'"';
         }
         clean
+    }
+}
+
+/// SWAR clean scan and copy for strings shorter than one word: pad with
+/// spaces in a local word so the tail takes the same SWAR test, then store
+/// the padded word in the reserved tail slack. On dirty nothing is written.
+///
+/// # Safety
+///
+/// `out` must have room for 8 bytes and must not overlap `bytes`.
+#[inline(always)]
+unsafe fn copy_clean_short(out: *mut u8, bytes: &[u8]) -> bool {
+    // SAFETY: the caller reserves the 8-byte store and `bytes.len() < 8`.
+    unsafe {
+        let mut chunk = [b' '; 8];
+        copy_bytes(chunk.as_mut_ptr(), bytes);
+        if dangerous_mask(u64::from_le_bytes(chunk)) != 0 {
+            return false;
+        }
+        out.cast::<[u8; 8]>().write_unaligned(chunk);
+        true
+    }
+}
+
+/// SWAR clean scan and copy for 8..=15 byte strings: check the first word,
+/// then the overlapping last word. On a dirty last word the clean first word
+/// is left in `out` and 8 is returned as the clean prefix; otherwise returns
+/// [`CLEAN_STRING`].
+///
+/// # Safety
+///
+/// `out` must have room for `bytes.len()` bytes and must not overlap `bytes`.
+#[inline(always)]
+unsafe fn copy_clean_mid(out: *mut u8, bytes: &[u8]) -> usize {
+    // SAFETY: the string holds at least 8 bytes at both ends.
+    unsafe {
+        let len = bytes.len();
+        let src = bytes.as_ptr();
+        let head = src.cast::<[u8; 8]>().read_unaligned();
+        if dangerous_mask(u64::from_le_bytes(head)) != 0 {
+            return 0;
+        }
+        out.cast::<[u8; 8]>().write_unaligned(head);
+        if len == 8 {
+            return CLEAN_STRING;
+        }
+        let tail = src.add(len - 8).cast::<[u8; 8]>().read_unaligned();
+        if dangerous_mask(u64::from_le_bytes(tail)) != 0 {
+            return 8;
+        }
+        out.add(len - 8).cast::<[u8; 8]>().write_unaligned(tail);
+        CLEAN_STRING
     }
 }
 
@@ -821,7 +931,7 @@ const ESCAPE_DIRECT_MAX: usize = 256;
 ///
 /// # Safety
 ///
-/// `w` must point into a region with room for at most `(bytes.len() - from) * 6`
+/// `w` must point into a region with room for at most `(bytes.len() - from) * 6 + 8`
 /// more bytes, and `w - from` must be a valid raw region endpoint.
 #[inline]
 unsafe fn escape_tail(mut w: *mut u8, bytes: &[u8], from: usize) -> *mut u8 {
@@ -843,7 +953,9 @@ unsafe fn escape_tail(mut w: *mut u8, bytes: &[u8], from: usize) -> *mut u8 {
             // borrow merely pass a clean byte through `escape_byte`.
             while flagged != 0 {
                 let pos = i + ((flagged.trailing_zeros() as usize) >> 3);
-                w = put(w, &bytes[run..pos]);
+                if run < pos {
+                    w = put(w, &bytes[run..pos]);
+                }
                 w = escape_byte(w, bytes[pos]);
                 run = pos + 1;
                 flagged &= flagged - 1;
@@ -851,19 +963,46 @@ unsafe fn escape_tail(mut w: *mut u8, bytes: &[u8], from: usize) -> *mut u8 {
             i += 8;
         }
         if i < len {
-            // Final partial word: check it padded, then either copy the whole
-            // clean run or classify the tail byte-wise.
-            let mut chunk = [b' '; 8];
-            copy_bytes(chunk.as_mut_ptr(), &bytes[i..]);
-            if dangerous_mask(u64::from_le_bytes(chunk)) == 0 {
-                w = put(w, &bytes[run..]);
+            if len >= 8 {
+                // Overlapping final word: the bytes before `i` were already
+                // checked, so their flag bits are masked out.
+                let start = len - 8;
+                let word = u64::from_le_bytes(*(src.add(start).cast::<[u8; 8]>()));
+                let flagged = dangerous_mask(word) & (!0u64 << ((i - start) * 8));
+                if flagged == 0 {
+                    w = put(w, &bytes[run..]);
+                } else {
+                    let mut flagged = flagged;
+                    while flagged != 0 {
+                        let pos = start + ((flagged.trailing_zeros() as usize) >> 3);
+                        if run < pos {
+                            w = put(w, &bytes[run..pos]);
+                        }
+                        w = escape_byte(w, bytes[pos]);
+                        run = pos + 1;
+                        flagged &= flagged - 1;
+                    }
+                    if run < len {
+                        w = put(w, &bytes[run..]);
+                    }
+                }
             } else {
-                w = put(w, &bytes[run..i]);
-                for &b in &bytes[i..] {
-                    w = escape_byte(w, b);
+                // Shorter than one word: pad with spaces and classify
+                // byte-wise when the tail needs escaping.
+                let mut chunk = [b' '; 8];
+                copy_bytes(chunk.as_mut_ptr(), &bytes[i..]);
+                if dangerous_mask(u64::from_le_bytes(chunk)) == 0 {
+                    w = put(w, &bytes[run..]);
+                } else {
+                    if run < i {
+                        w = put(w, &bytes[run..i]);
+                    }
+                    for &b in &bytes[i..] {
+                        w = escape_byte(w, b);
+                    }
                 }
             }
-        } else {
+        } else if run < i {
             w = put(w, &bytes[run..i]);
         }
         w
@@ -936,7 +1075,7 @@ fn escaped_len(bytes: &[u8]) -> Option<usize> {
 /// # Safety
 ///
 /// `dst` must have room for `src.len()` bytes and must not overlap `src`.
-#[inline]
+#[inline(always)]
 unsafe fn copy_bytes(dst: *mut u8, src: &[u8]) {
     let n = src.len();
     let s = src.as_ptr();
@@ -1003,33 +1142,14 @@ unsafe fn put(w: *mut u8, bytes: &[u8]) -> *mut u8 {
 ///
 /// # Safety
 ///
-/// `w` must point into a region with room for the escape, at most 6 bytes
-/// (`\u00XX`).
+/// `w` must point into a region with room for 8 bytes.
 #[inline]
-unsafe fn escape_byte(mut w: *mut u8, byte: u8) -> *mut u8 {
-    // SAFETY: the caller guarantees room for the escape (at most 6 bytes).
+unsafe fn escape_byte(w: *mut u8, byte: u8) -> *mut u8 {
+    // SAFETY: the caller reserves the full 8-byte table store.
     unsafe {
-        let class = ESCAPE[usize::from(byte)];
-        if class == 0 {
-            *w = byte;
-            return w.add(1);
-        }
-        *w = b'\\';
-        w = w.add(1);
-        match class {
-            CLASS_UNICODE => {
-                *w = b'u';
-                *w.add(1) = b'0';
-                *w.add(2) = b'0';
-                *w.add(3) = HEX[usize::from(byte >> 4)];
-                *w.add(4) = HEX[usize::from(byte & 0x0f)];
-                w.add(5)
-            },
-            short => {
-                *w = SHORT_ESCAPES[usize::from(short)];
-                w.add(1)
-            },
-        }
+        let entry = ESCAPE_SEQ[usize::from(byte)];
+        w.cast::<u64>().write_unaligned(entry.to_le());
+        w.add((entry >> 56) as usize)
     }
 }
 
@@ -1297,7 +1417,7 @@ pub(crate) mod serde_impls {
     use super::{VecSink, Writer};
     use crate::{
         Error, Result,
-        value::{Str, Value},
+        value::{Map, Str, Value},
     };
 
     /// Map key and serialization failures onto [`Error::Custom`], matching the
@@ -1372,40 +1492,47 @@ pub(crate) mod serde_impls {
 
         forward_uint!(serialize_u8(u8), serialize_u16(u16), serialize_u32(u32),);
 
+        #[inline(always)]
         fn serialize_i64(self, v: i64) -> Result<()> {
             let mut buffer = itoa::Buffer::new();
             self.writer.out.extend(buffer.format(v).as_bytes());
             Ok(())
         }
 
+        #[inline(always)]
         fn serialize_u64(self, v: u64) -> Result<()> {
             let mut buffer = itoa::Buffer::new();
             self.writer.out.extend(buffer.format(v).as_bytes());
             Ok(())
         }
 
+        #[inline(always)]
         fn serialize_i128(self, v: i128) -> Result<()> {
             let mut buffer = itoa::Buffer::new();
             self.writer.out.extend(buffer.format(v).as_bytes());
             Ok(())
         }
 
+        #[inline(always)]
         fn serialize_u128(self, v: u128) -> Result<()> {
             let mut buffer = itoa::Buffer::new();
             self.writer.out.extend(buffer.format(v).as_bytes());
             Ok(())
         }
 
+        #[inline(always)]
         fn serialize_f32(self, v: f32) -> Result<()> {
             self.writer.write_f32(v);
             Ok(())
         }
 
+        #[inline(always)]
         fn serialize_f64(self, v: f64) -> Result<()> {
             self.writer.write_f64(v);
             Ok(())
         }
 
+        #[inline(always)]
         fn serialize_bool(self, v: bool) -> Result<()> {
             self.writer.out.extend(if v {
                 &b"true"[..]
@@ -1415,12 +1542,14 @@ pub(crate) mod serde_impls {
             Ok(())
         }
 
+        #[inline(always)]
         fn serialize_char(self, v: char) -> Result<()> {
             let mut buffer = [0; 4];
             self.writer.write_escaped(v.encode_utf8(&mut buffer));
             Ok(())
         }
 
+        #[inline(always)]
         fn serialize_str(self, v: &str) -> Result<()> {
             self.writer.write_escaped(v);
             Ok(())
@@ -1434,6 +1563,7 @@ pub(crate) mod serde_impls {
             self.serialize_unit()
         }
 
+        #[inline(always)]
         fn serialize_some<T>(self, value: &T) -> Result<()>
         where
             T: ?Sized + Serialize,
@@ -1441,6 +1571,7 @@ pub(crate) mod serde_impls {
             value.serialize(self)
         }
 
+        #[inline(always)]
         fn serialize_unit(self) -> Result<()> {
             self.writer.out.extend(b"null");
             Ok(())
@@ -1989,6 +2120,9 @@ pub(crate) mod serde_impls {
     /// identity against serde_json holds from its zmij switch (1.0.147)
     /// onward; older ryu-based versions print `1e300` for `1e+300`.
     impl Serialize for Value<'_> {
+        /// Inlines the scalar dispatch so only nested containers pay a call;
+        /// the bulk of a document is scalars at the innermost loop level.
+        #[inline(always)]
         fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
         where
             S: serde::Serializer,
@@ -2000,10 +2134,37 @@ pub(crate) mod serde_impls {
                 Value::U64(n) => serializer.serialize_u64(*n),
                 Value::F64(n) => serializer.serialize_f64(*n),
                 Value::Str(s) => serializer.serialize_str(s.as_str()),
-                Value::Array(items) => items.serialize(serializer),
-                Value::Object(members) => members.serialize(serializer),
+                Value::Array(items) => serialize_array(items, serializer),
+                Value::Object(members) => serialize_object(members, serializer),
             }
         }
+    }
+
+    fn serialize_array<S>(
+        items: &[Value<'_>],
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeSeq as _;
+        let mut seq = serializer.serialize_seq(Some(items.len()))?;
+        for item in items {
+            seq.serialize_element(item)?;
+        }
+        seq.end()
+    }
+
+    fn serialize_object<S>(members: &Map<'_>, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap as _;
+        let mut map = serializer.serialize_map(Some(members.len()))?;
+        for (key, value) in members {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
     }
 }
 
@@ -2319,9 +2480,9 @@ mod tests {
     /// byte value and class.
     #[test]
     fn expansion_table_matches_escape_lengths() {
-        let mut buf = [0u8; 6];
+        let mut buf = [0u8; 8];
         for b in 0..=u8::MAX {
-            // SAFETY: `buf` holds the 6-byte maximum escape.
+            // SAFETY: `buf` holds the 8-byte table store.
             let written = unsafe { super::escape_byte(buf.as_mut_ptr(), b) };
             let out_len = written.addr() - buf.as_ptr().addr();
             assert_eq!(
@@ -2424,7 +2585,7 @@ mod tests {
                 let mut out = Vec::with_capacity(expected.len());
                 out.push(b'"');
                 out.extend_from_slice(&bytes[..from]);
-                out.reserve((bytes.len() - from) * 6 + 1);
+                out.reserve((bytes.len() - from) * 6 + 8);
                 // SAFETY: the reserve covers the worst-case expansion, and the
                 // pointer is taken after the reserve.
                 let w = unsafe { escape_tail(out.as_mut_ptr().add(out.len()), bytes, from) };
