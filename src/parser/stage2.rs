@@ -52,6 +52,26 @@ fn syntax(message: &str, offset: usize) -> Error {
     }
 }
 
+/// Dense handler class for each input byte at an index entry: structural and
+/// quote bytes map to 0..=6, everything else (token starts and high-bit
+/// leads) to the `u8::MAX` default. A dense table keeps the loop's dispatch
+/// to a small jump table with a direct taken branch to the token/key path.
+const BYTE_CLASS_DEFAULT: u8 = u8::MAX;
+const BYTE_CLASS: [u8; 256] = build_byte_class();
+
+const fn build_byte_class() -> [u8; 256] {
+    let mut t = [BYTE_CLASS_DEFAULT; 256];
+    t[b'[' as usize] = 0;
+    t[b'{' as usize] = 1;
+    t[b'}' as usize] = 2;
+    t[b']' as usize] = 3;
+    t[b',' as usize] = 4;
+    t[b':' as usize] = 5;
+    t[b'"' as usize] = 6;
+    t[b'\'' as usize] = 6;
+    t
+}
+
 /// Build a DOM from the structural `index` and the clean-string `spans` of
 /// stage 1 over `bytes`.
 ///
@@ -89,8 +109,8 @@ pub(crate) fn build<'a>(bytes: &'a [u8], index: &[u32], spans: &[Span]) -> Resul
         // after index construction over the same slice.
         debug_assert!(off < bytes.len());
         let b = unsafe { *bytes.get_unchecked(off) };
-        match b {
-            b'{' | b'[' => {
+        match BYTE_CLASS[b as usize] {
+            0 => {
                 check_value_position(&stack, off)?;
                 if stack.len() >= MAX_DEPTH {
                     return Err(Error::DepthLimitExceeded {
@@ -98,20 +118,26 @@ pub(crate) fn build<'a>(bytes: &'a [u8], index: &[u32], spans: &[Span]) -> Resul
                         offset: off,
                     });
                 }
-                stack.push(if b == b'[' {
-                    Frame::Array {
-                        items: Vec::new(),
-                        after_element: false,
-                    }
-                } else {
-                    Frame::Object {
-                        map: Map::with_capacity(8),
-                        state: ObjState::KeyOrClose,
-                        pending_key: None,
-                    }
+                stack.push(Frame::Array {
+                    items: Vec::new(),
+                    after_element: false,
                 });
             },
-            b'}' => {
+            1 => {
+                check_value_position(&stack, off)?;
+                if stack.len() >= MAX_DEPTH {
+                    return Err(Error::DepthLimitExceeded {
+                        limit: MAX_DEPTH,
+                        offset: off,
+                    });
+                }
+                stack.push(Frame::Object {
+                    map: Map::with_capacity(8),
+                    state: ObjState::KeyOrClose,
+                    pending_key: None,
+                });
+            },
+            2 => {
                 if !matches!(
                     stack.last(),
                     Some(Frame::Object {
@@ -141,7 +167,7 @@ pub(crate) fn build<'a>(bytes: &'a [u8], index: &[u32], spans: &[Span]) -> Resul
                     _ => unreachable!("frame kind checked above"),
                 }
             },
-            b']' => {
+            3 => {
                 if !matches!(stack.last(), Some(Frame::Array { .. })) {
                     return Err(match stack.last() {
                         Some(Frame::Object {
@@ -165,7 +191,7 @@ pub(crate) fn build<'a>(bytes: &'a [u8], index: &[u32], spans: &[Span]) -> Resul
                     _ => unreachable!("frame kind checked above"),
                 }
             },
-            b',' => match stack.last_mut() {
+            4 => match stack.last_mut() {
                 Some(Frame::Array { after_element, .. }) if *after_element => {
                     *after_element = false;
                 },
@@ -187,7 +213,7 @@ pub(crate) fn build<'a>(bytes: &'a [u8], index: &[u32], spans: &[Span]) -> Resul
                     })
                 },
             },
-            b':' => match stack.last_mut() {
+            5 => match stack.last_mut() {
                 Some(Frame::Object { state, .. }) if *state == ObjState::Colon => {
                     *state = ObjState::Value;
                 },
@@ -198,7 +224,7 @@ pub(crate) fn build<'a>(bytes: &'a [u8], index: &[u32], spans: &[Span]) -> Resul
                     })
                 },
             },
-            b'"' | b'\'' => {
+            6 => {
                 // A quoted string is a key only in key position; every other
                 // position is validated before parsing so a misplaced string
                 // reports the structural error instead of its own parse error
@@ -251,7 +277,7 @@ pub(crate) fn build<'a>(bytes: &'a [u8], index: &[u32], spans: &[Span]) -> Resul
                     let end = token_end(bytes, off);
                     token_value(&bytes[off..end], off)?
                 };
-                deliver(&mut stack, &mut root, v);
+                deliver_array_fast(&mut stack, &mut root, v);
             },
         }
     }
@@ -302,19 +328,7 @@ fn deliver<'a>(stack: &mut Vec<Frame<'a>>, root: &mut Option<Value<'a>>, v: Valu
         Some(Frame::Array {
             items,
             after_element,
-        }) => {
-            if items.capacity() == 0 {
-                // First push on an empty array otherwise goes through the
-                // generic growth routine for the initial capacity; allocate
-                // that first block directly. Empty arrays still allocate
-                // nothing. The old vector owns no allocation, so overwriting
-                // it skips the drop glue the assignment would emit.
-                // SAFETY: `capacity == 0` means the vector owns no storage.
-                unsafe { core::ptr::write(items, Vec::with_capacity(4)) };
-            }
-            items.push(v);
-            *after_element = true;
-        },
+        }) => push_array_item(items, after_element, v),
         Some(Frame::Object {
             map,
             state,
@@ -328,6 +342,49 @@ fn deliver<'a>(stack: &mut Vec<Frame<'a>>, root: &mut Option<Value<'a>>, v: Valu
             *state = ObjState::CommaOrClose;
         },
     }
+}
+
+/// Attach a value at a call site whose parent is usually an array: the frame
+/// check and array push are inlined while object/root delivery falls back to
+/// [`deliver`].
+#[inline]
+fn deliver_array_fast<'a>(stack: &mut Vec<Frame<'a>>, root: &mut Option<Value<'a>>, v: Value<'a>) {
+    if let Some(Frame::Array {
+        items,
+        after_element,
+    }) = stack.last_mut()
+    {
+        push_array_item(items, after_element, v);
+        return;
+    }
+    deliver(stack, root, v);
+}
+
+/// Append one array element. The first push on an empty array otherwise goes
+/// through the generic growth routine for the initial capacity; allocate that
+/// first block directly. Empty arrays still allocate nothing. The old vector
+/// owns no allocation, so overwriting it skips the drop glue the assignment
+/// would emit.
+#[inline]
+fn push_array_item<'a>(items: &mut Vec<Value<'a>>, after_element: &mut bool, v: Value<'a>) {
+    let len = items.len();
+    if len == items.capacity() {
+        if len == 0 {
+            // SAFETY: `len == capacity == 0` means the vector owns no
+            // storage.
+            unsafe { core::ptr::write(items, Vec::with_capacity(4)) };
+        } else {
+            items.reserve(1);
+        }
+    }
+    // SAFETY: capacity exceeds the length after the growth check above, so
+    // the slot at `len` is uninitialized; writing it and publishing the new
+    // length moves `v` into the vector.
+    unsafe {
+        items.as_mut_ptr().add(len).write(v);
+        items.set_len(len + 1);
+    }
+    *after_element = true;
 }
 
 /// Interpret `true` / `false` / `null` keywords by direct comparison at the
@@ -394,6 +451,25 @@ pub(crate) fn parse_identifier(bytes: &[u8], off: usize, end: usize) -> Result<S
     parse_identifier_bounded(bytes, off, IdentEnd::At(end))
 }
 
+/// Length of the leading ASCII identifier run in an 8-byte word, SWAR style:
+/// the high bit of a lane is set exactly for `[A-Za-z0-9_$]`. The caller
+/// guarantees every lane is ASCII, so the range adds never carry across
+/// lanes.
+#[inline]
+fn leading_ident(word: u64) -> usize {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const fn eq(w: u64, c: u8) -> u64 {
+        let diff = w ^ ((c as u64) * ONES);
+        !((diff + 0x7f7f_7f7f_7f7f_7f7f) & HI)
+    }
+    let digits = (word + 0x5050_5050_5050_5050) & !(word + 0x4646_4646_4646_4646) & HI;
+    let upper = (word + 0x3f3f_3f3f_3f3f_3f3f) & !(word + 0x2525_2525_2525_2525) & HI;
+    let lower = (word + 0x1f1f_1f1f_1f1f_1f1f) & !(word + 0x0505_0505_0505_0505) & HI;
+    let ident = digits | upper | lower | eq(word, b'$') | eq(word, b'_');
+    (!ident & HI).trailing_zeros() as usize / 8
+}
+
 fn parse_identifier_bounded(bytes: &[u8], off: usize, bound: IdentEnd) -> Result<Str<'_>> {
     // Bytes since the end of the previous escape are appended as one raw
     // segment when the next escape starts, and once more after the loop, so
@@ -406,6 +482,21 @@ fn parse_identifier_bounded(bytes: &[u8], off: usize, bound: IdentEnd) -> Result
         IdentEnd::At(end) => end.min(bytes.len()),
     };
     while i < end {
+        // Fast-forward ASCII identifier runs a whole 8-byte word at a time;
+        // the scalar body handles the first non-identifier byte (escape,
+        // error or token boundary).
+        if i + 8 <= end {
+            // SAFETY: `i + 8 <= end <= bytes.len()`.
+            let word = unsafe { bytes.as_ptr().add(i).cast::<u64>().read_unaligned() };
+            if word & 0x8080_8080_8080_8080 == 0 {
+                let run = leading_ident(u64::from_le(word));
+                if run == 8 {
+                    i += 8;
+                    continue;
+                }
+                i += run;
+            }
+        }
         // SAFETY: `i < end <= bytes.len()`, so the read is in bounds.
         let b = unsafe { *bytes.get_unchecked(i) };
         let flags = CLASSES[b as usize];
@@ -1053,6 +1144,65 @@ mod tests {
         assert_eq!(
             v.as_object().unwrap().get_index(0).unwrap().0.as_str(),
             "abc"
+        );
+    }
+
+    /// The SWAR identifier mask must agree with the byte-class predicate for
+    /// every ASCII byte at every lane, and for mixed random words.
+    #[test]
+    fn swar_identifier_run_matches_scalar() {
+        let is_ident = |b: u8| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'$' | b'_');
+        for byte in 0_u8..0x80 {
+            for lane in 0..8 {
+                let mut word = [b'a'; 8];
+                word[lane] = byte;
+                let expect = word.iter().take_while(|&&b| is_ident(b)).count();
+                assert_eq!(
+                    super::leading_ident(u64::from_le_bytes(word)),
+                    expect,
+                    "byte {byte:#x} lane {lane}"
+                );
+            }
+        }
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..2000 {
+            let mut word = [0_u8; 8];
+            for b in &mut word {
+                *b = u8::try_from((next() >> 33) & 0x7f).expect("7-bit value");
+            }
+            let expect = word.iter().take_while(|&&b| is_ident(b)).count();
+            assert_eq!(
+                super::leading_ident(u64::from_le_bytes(word)),
+                expect,
+                "word {word:?}"
+            );
+        }
+    }
+
+    /// Identifier runs spanning SWAR word boundaries, with escapes and
+    /// non-ASCII code points interrupting them.
+    #[test]
+    fn identifier_runs_across_word_boundaries() {
+        let v = ok("{abcdefghijklmnopqrstuvwxyz0123456789_$: 1}");
+        assert_eq!(
+            v.as_object().unwrap().get_index(0).unwrap().0.as_str(),
+            "abcdefghijklmnopqrstuvwxyz0123456789_$"
+        );
+        let v = ok(r"{abcdefgh\u0061ijklmnopqrstuvwxyz: 1}");
+        assert_eq!(
+            v.as_object().unwrap().get_index(0).unwrap().0.as_str(),
+            "abcdefghaijklmnopqrstuvwxyz"
+        );
+        let v = ok("{abcdefghéijklmnop: 1}");
+        assert_eq!(
+            v.as_object().unwrap().get_index(0).unwrap().0.as_str(),
+            "abcdefghéijklmnop"
         );
     }
 
