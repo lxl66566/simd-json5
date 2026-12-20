@@ -361,6 +361,275 @@ fn skip_seps(bytes: &[u8], mut i: usize) -> Result<usize> {
     }
 }
 
+/// Per-byte `== c` zero flag in a little-endian word: the high bit of lane
+/// `b` is set when `b == c`. Borrow from a matching lane can also flag the
+/// next `0x01` lane, which is always more significant than the match, so the
+/// lowest flagged lane is a real match.
+const fn swar_zero(w: u64, c: u8) -> u64 {
+    let x = w ^ ((c as u64) * 0x0101_0101_0101_0101);
+    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
+}
+
+/// Offset of the closing quote of a clean quoted string opening at `open`,
+/// or `usize::MAX` when its content has an escape or raw control byte
+/// (`0x00..=0x0D`) before the quote: those strings need the full stage-2
+/// parse, which owns escape decoding and error offsets. The caller compares
+/// the raw content against the path segment; scanning past the string into
+/// following bytes is safe because the first quote after `open` closes it
+/// and any earlier escape or control byte rejects the fast path.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn clean_string_end(bytes: &[u8], open: usize, quote: u8) -> usize {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const BS: u64 = 0x5c5c_5c5c_5c5c_5c5c;
+    const CONTROL_MAX: u64 = 0x0e0e_0e0e_0e0e_0e0e;
+    let q = ONES * u64::from(quote);
+    let interest = |w: u64| {
+        let x = w ^ q;
+        let quote_hits = x.wrapping_sub(ONES) & !x;
+        let y = w ^ BS;
+        let bs_hits = y.wrapping_sub(ONES) & !y;
+        (quote_hits | bs_hits | (w.wrapping_sub(CONTROL_MAX) & !w)) & HI
+    };
+    let mut i = open + 1;
+    while i + 16 <= bytes.len() {
+        // SAFETY: the loop bound keeps both 8-byte loads inside `bytes`.
+        let w0 = u64::from_le(unsafe { bytes.as_ptr().add(i).cast::<u64>().read_unaligned() });
+        let m0 = interest(w0);
+        if m0 != 0 {
+            let at = i + (m0.trailing_zeros() as usize) / 8;
+            // SAFETY: `at` is an in-bounds lane of the loaded word.
+            return if unsafe { *bytes.get_unchecked(at) } == quote {
+                at
+            } else {
+                usize::MAX
+            };
+        }
+        // SAFETY: the loop bound keeps both 8-byte loads inside `bytes`.
+        let w1 = u64::from_le(unsafe { bytes.as_ptr().add(i + 8).cast::<u64>().read_unaligned() });
+        let m1 = interest(w1);
+        if m1 != 0 {
+            let at = i + 8 + (m1.trailing_zeros() as usize) / 8;
+            // SAFETY: `at` is an in-bounds lane of the loaded word.
+            return if unsafe { *bytes.get_unchecked(at) } == quote {
+                at
+            } else {
+                usize::MAX
+            };
+        }
+        i += 16;
+    }
+    while i + 8 <= bytes.len() {
+        // SAFETY: the loop bound keeps the 8-byte load inside `bytes`.
+        let w = u64::from_le(unsafe { bytes.as_ptr().add(i).cast::<u64>().read_unaligned() });
+        let m = interest(w);
+        if m != 0 {
+            let at = i + (m.trailing_zeros() as usize) / 8;
+            // SAFETY: `at` is an in-bounds lane of the loaded word.
+            return if unsafe { *bytes.get_unchecked(at) } == quote {
+                at
+            } else {
+                usize::MAX
+            };
+        }
+        i += 8;
+    }
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == quote {
+            return i;
+        }
+        if b == b'\\' || b <= 0x0d {
+            return usize::MAX;
+        }
+        i += 1;
+    }
+    usize::MAX
+}
+
+/// Byte equality for a key range without a `memcmp` call: an explicit length
+/// check skips content reads for mismatched lengths, and word loads cover
+/// the content in overlapping 8-byte chunks.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn range_eq_key(bytes: &[u8], start: usize, end: usize, key: &str) -> bool {
+    let len = end - start;
+    let key_bytes = key.as_bytes();
+    if len != key_bytes.len() {
+        return false;
+    }
+    // SAFETY: callers pass a range inside `bytes`.
+    let src = unsafe { bytes.as_ptr().add(start) };
+    if len >= 8 {
+        let dst = key_bytes.as_ptr();
+        let mut off = 0;
+        while off + 8 < len {
+            // SAFETY: `off + 8 < len` and both runs hold `len` bytes.
+            let lhs = unsafe { src.add(off).cast::<u64>().read_unaligned() };
+            let rhs = unsafe { dst.add(off).cast::<u64>().read_unaligned() };
+            if lhs != rhs {
+                return false;
+            }
+            off += 8;
+        }
+        // SAFETY: `len >= 8`, so the last 8 bytes start at `len - 8`.
+        let lhs = unsafe { src.add(len - 8).cast::<u64>().read_unaligned() };
+        let rhs = unsafe { dst.add(len - 8).cast::<u64>().read_unaligned() };
+        return lhs == rhs;
+    }
+    let mut i = 0;
+    while i < len {
+        // SAFETY: `i < len`, and both runs hold `len` bytes (the key may be empty).
+        if unsafe { *src.add(i) != *key_bytes.as_ptr().add(i) } {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// End of a line comment whose hit byte is at `at`: `Some` when the hit
+/// terminates the comment (`\n`, `\r` or U+2028/U+2029), `None` when it is a
+/// control byte or lone `0xE2` inside the comment.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn line_comment_end(bytes: &[u8], at: usize) -> Option<usize> {
+    let b = bytes[at];
+    if b == b'\n' || b == b'\r' {
+        return Some(at + 1);
+    }
+    if b == 0xe2
+        && bytes.get(at + 1) == Some(&0x80)
+        && matches!(bytes.get(at + 2), Some(&(0xa8 | 0xa9)))
+    {
+        return Some(at + 3);
+    }
+    None
+}
+
+/// Position just past the comment whose `/` is at `slash`, matching
+/// [`skip_comment`]'s grammar and errors. Comments are short in typical
+/// documents, so the word-at-a-time scan avoids the per-call dispatch and
+/// setup of `memchr`; kept out of line so the rarely taken comment arm does
+/// not bloat the walk's hot loop.
+#[inline(never)]
+fn skip_comment_fast(bytes: &[u8], slash: usize) -> Result<usize> {
+    match bytes.get(slash + 1) {
+        Some(b'/') => {
+            let mut i = slash + 2;
+            'line: while i + 16 <= bytes.len() {
+                // SAFETY: the loop condition keeps both loads in bounds.
+                let w0 =
+                    u64::from_le(unsafe { bytes.as_ptr().add(i).cast::<u64>().read_unaligned() });
+                // Lanes `<= 0x0D` cover LF and CR; the lowest flagged byte
+                // is always a real one. Only `0xE2` can start the U+2028 /
+                // U+2029 sequences.
+                let low = w0.wrapping_sub(0x0e0e_0e0e_0e0e_0e0e) & !w0 & 0x8080_8080_8080_8080;
+                let hits = low | swar_zero(w0, 0xe2);
+                if hits != 0 {
+                    let at = i + (hits.trailing_zeros() as usize) / 8;
+                    if let Some(end) = line_comment_end(bytes, at) {
+                        return Ok(end);
+                    }
+                    i = at + 1;
+                    continue 'line;
+                }
+                // SAFETY: the loop condition keeps both loads in bounds.
+                let w1 = u64::from_le(unsafe {
+                    bytes.as_ptr().add(i + 8).cast::<u64>().read_unaligned()
+                });
+                let low = w1.wrapping_sub(0x0e0e_0e0e_0e0e_0e0e) & !w1 & 0x8080_8080_8080_8080;
+                let hits = low | swar_zero(w1, 0xe2);
+                if hits != 0 {
+                    let at = i + 8 + (hits.trailing_zeros() as usize) / 8;
+                    if let Some(end) = line_comment_end(bytes, at) {
+                        return Ok(end);
+                    }
+                    i = at + 1;
+                    continue 'line;
+                }
+                i += 16;
+            }
+            while i + 8 <= bytes.len() {
+                // SAFETY: the loop condition keeps the 8-byte load in bounds.
+                let w =
+                    u64::from_le(unsafe { bytes.as_ptr().add(i).cast::<u64>().read_unaligned() });
+                let low = w.wrapping_sub(0x0e0e_0e0e_0e0e_0e0e) & !w & 0x8080_8080_8080_8080;
+                let hits = low | swar_zero(w, 0xe2);
+                if hits != 0 {
+                    let at = i + (hits.trailing_zeros() as usize) / 8;
+                    if let Some(end) = line_comment_end(bytes, at) {
+                        return Ok(end);
+                    }
+                    i = at + 1;
+                    continue;
+                }
+                i += 8;
+            }
+            while i < bytes.len() {
+                if let Some(end) = line_comment_end(bytes, i) {
+                    return Ok(end);
+                }
+                i += 1;
+            }
+            Ok(bytes.len())
+        },
+        Some(b'*') => {
+            let mut i = slash + 2;
+            while i + 16 <= bytes.len() {
+                // SAFETY: the loop condition keeps both loads in bounds.
+                let w0 =
+                    u64::from_le(unsafe { bytes.as_ptr().add(i).cast::<u64>().read_unaligned() });
+                let mut hits = swar_zero(w0, b'*');
+                while hits != 0 {
+                    let at = i + (hits.trailing_zeros() as usize) / 8;
+                    if bytes[at] == b'*' && bytes.get(at + 1) == Some(&b'/') {
+                        return Ok(at + 2);
+                    }
+                    hits &= hits - 1;
+                }
+                // SAFETY: the loop condition keeps both loads in bounds.
+                let w1 = u64::from_le(unsafe {
+                    bytes.as_ptr().add(i + 8).cast::<u64>().read_unaligned()
+                });
+                let mut hits = swar_zero(w1, b'*');
+                while hits != 0 {
+                    let at = i + 8 + (hits.trailing_zeros() as usize) / 8;
+                    if bytes[at] == b'*' && bytes.get(at + 1) == Some(&b'/') {
+                        return Ok(at + 2);
+                    }
+                    hits &= hits - 1;
+                }
+                i += 16;
+            }
+            while i + 8 <= bytes.len() {
+                // SAFETY: the loop condition keeps the 8-byte load in bounds.
+                let w =
+                    u64::from_le(unsafe { bytes.as_ptr().add(i).cast::<u64>().read_unaligned() });
+                let mut hits = swar_zero(w, b'*');
+                while hits != 0 {
+                    let at = i + (hits.trailing_zeros() as usize) / 8;
+                    if bytes[at] == b'*' && bytes.get(at + 1) == Some(&b'/') {
+                        return Ok(at + 2);
+                    }
+                    hits &= hits - 1;
+                }
+                i += 8;
+            }
+            while i < bytes.len() {
+                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    return Ok(i + 2);
+                }
+                i += 1;
+            }
+            Err(Error::UnterminatedComment { offset: slash })
+        },
+        // A lone `/` at end of input, or one that introduces nothing.
+        _ => skip_comment(bytes, slash),
+    }
+}
+
 /// First decision byte and its offset at or after `from`: ASCII whitespace,
 /// comments and Unicode whitespace are skipped. Bytes outside strings and
 /// comments that are neither separators nor token bytes are rejected with the
@@ -391,7 +660,7 @@ fn skip_seps_next_simd<S: Simd>(
             b'\t'..=b'\r' | b' ' => {
                 i = skip_ascii_ws_simd(simd, bytes, i);
             },
-            b'/' => i = skip_comment(bytes, i)?,
+            b'/' => i = skip_comment_fast(bytes, i)?,
             b if b >= 0x80 => match decode_seq(bytes, i) {
                 // Unicode whitespace skips; every other non-ASCII sequence is
                 // an ordinary token byte and stops the scan.
@@ -798,7 +1067,7 @@ fn value_end_impl<S: Simd>(
                             continue 'scan;
                         } else {
                             // Validated input only uses `/` to open a comment.
-                            i = skip_comment(bytes, at)?;
+                            i = skip_comment_fast(bytes, at)?;
                             continue 'scan;
                         }
                     }
@@ -823,7 +1092,7 @@ fn value_end_impl<S: Simd>(
                     i = string_end_simd(simd, bytes, at, b)?;
                 } else {
                     // Validated input only uses `/` to open a comment.
-                    i = skip_comment(bytes, at)?;
+                    i = skip_comment_fast(bytes, at)?;
                 }
             }
         },
@@ -1143,17 +1412,28 @@ fn object_member_impl<S: Simd>(
             break;
         }
         // The key: stage-2 parsing gives the exact DOM spelling semantics.
-        let (key_str, key_end) = match b {
+        // Clean quoted keys compare their raw content directly; every other
+        // spelling (escapes, line breaks) goes through the full parse.
+        let matched;
+        let key_end = match b {
             b'"' | b'\'' => {
-                let (s, e) = stage2::parse_string(bytes, i)?;
-                (s, e)
+                let close = clean_string_end(bytes, i, b);
+                if close == usize::MAX {
+                    let (s, e) = stage2::parse_string(bytes, i)?;
+                    matched = s.as_str() == key;
+                    e
+                } else {
+                    matched = range_eq_key(bytes, i + 1, close, key);
+                    close + 1
+                }
             },
             _ => {
                 if matches!(b, b'+' | b'-' | b'.' | b'0'..=b'9') {
                     return Err(syntax("expected identifier or string key", i));
                 }
                 let e = token_end_simd(simd, bytes, i);
-                (stage2::parse_identifier(bytes, i, e)?, e)
+                matched = stage2::parse_identifier(bytes, i, e)?.as_str() == key;
+                e
             },
         };
         let Some((colon, colon_i)) = skip_seps_next_simd(simd, bytes, key_end)? else {
@@ -1166,7 +1446,7 @@ fn object_member_impl<S: Simd>(
             return Err(syntax("expected value", bytes.len()));
         };
         let vend = value_end_impl(simd, bytes, value_i, ranges)?;
-        if key_str.as_str() == key {
+        if matched {
             found = Some((value_i, vend));
         }
         // Validated by the walk: `,` continues, `}` (possibly after a
@@ -1541,6 +1821,28 @@ mod tests {
         );
     }
 
+    /// Clean quoted keys compare raw content without unescaping; escaped,
+    /// long and non-ASCII keys keep matching the DOM spelling, and key
+    /// grammar errors stay exact on misses.
+    #[test]
+    fn clean_quoted_keys_match_dom() {
+        for len in [0usize, 1, 7, 8, 15, 16, 17, 31, 32, 65] {
+            let key: String = (0..len)
+                .map(|i| char::from(b'a' + u8::try_from(i % 26).unwrap()))
+                .collect();
+            let src = format!("{{ \"{key}\": 1, other: 2 }}");
+            assert_eq!(get_ok(&src, &[&key]).unwrap().raw(), "1", "len {len}");
+            assert!(get_ok(&src, &[&key, "x"]).is_none());
+        }
+        let src = r#"{ "a\nb": 1, 'c\'d': 2, "éλ": 3 }"#;
+        assert_eq!(get_ok(src, &["a\nb"]).unwrap().raw(), "1");
+        assert_eq!(get_ok(src, &["c'd"]).unwrap().raw(), "2");
+        assert_eq!(get_ok(src, &["éλ"]).unwrap().raw(), "3");
+        // A raw newline in a quoted key is rejected even when the path misses.
+        let bad = "{ \"a\nb\": 1 }";
+        assert_eq!(get_err(bad, &["x"]), crate::from_str(bad).unwrap_err());
+    }
+
     /// Identifiers with `\uXXXX` escapes match their decoded spelling.
     #[test]
     fn escaped_identifier_keys() {
@@ -1862,6 +2164,97 @@ mod tests {
                 (Ok(_), Ok(_), Ok(_)) => {},
                 other => panic!("status mismatch for {src:?}: {other:?}"),
             }
+        }
+    }
+
+    /// The word-at-a-time comment scanner matches stage 1's canonical
+    /// `skip_comment` on boundary alignments, terminators, non-terminator
+    /// `0xE2` bytes and unterminated forms.
+    #[test]
+    fn comment_fast_matches_stage1() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            state ^= state << 7;
+            state ^= state >> 9;
+            state
+        };
+        let alphabet = [
+            b'a', b' ', b'\n', b'\r', b'*', b'/', 0xe2, 0x80, 0xa8, 0xa9, 0x99, 0x00, 0x0b, 0xc3,
+            0xa9,
+        ];
+        let alphabet_len = u64::try_from(alphabet.len()).unwrap();
+        for len in 0..48 {
+            for kind in *b"/*" {
+                for align in 0..9 {
+                    let mut bytes = vec![b' '; align];
+                    bytes.push(b'/');
+                    bytes.push(kind);
+                    for _ in 0..len {
+                        bytes.push(
+                            alphabet
+                                [usize::try_from(next() % alphabet_len).unwrap() % alphabet.len()],
+                        );
+                    }
+                    assert_eq!(
+                        skip_comment_fast(&bytes, align),
+                        skip_comment(&bytes, align),
+                        "{bytes:?}"
+                    );
+                }
+            }
+        }
+        for pad in 0..16 {
+            let mut line = b"//".to_vec();
+            line.extend_from_slice(&vec![b'a'; pad]);
+            line.extend_from_slice(&[0xe2, 0x80, 0xa8, b'x']);
+            assert_eq!(skip_comment_fast(&line, 0), Ok(2 + pad + 3));
+
+            let mut block = b"/*".to_vec();
+            block.extend_from_slice(&vec![b' '; pad]);
+            block.extend_from_slice(b"*/tail");
+            assert_eq!(skip_comment_fast(&block, 0), Ok(2 + pad + 2));
+        }
+    }
+
+    /// Comments around the scanner's word boundaries and line terminators
+    /// locate members and report errors exactly like the DOM parser, in both
+    /// the root walk and skipped-container extents.
+    #[test]
+    fn comment_boundaries_match_dom() {
+        for comment in [
+            "// x\n",
+            "//x\u{2028}",
+            "//x\u{2029}",
+            "// x\r",
+            "// \u{00e9}\u{2019} x\n",
+            "/**/",
+            "/* * */",
+            "/* * / */",
+            "/*\u{00e9}*/",
+            "/* span */",
+        ] {
+            let src = format!("{comment} {{ a: 1 }}");
+            assert_eq!(get_ok(&src, &["a"]).unwrap().raw(), "1", "{comment:?}");
+            assert_eq!(
+                get_ok(&src, &[]).unwrap().to_value().unwrap(),
+                crate::from_str(&src).unwrap(),
+                "{comment:?}"
+            );
+            let nested = format!("[1, {comment} 2]");
+            assert_eq!(get_ok(&nested, &["1"]).unwrap().raw(), "2", "{comment:?}");
+        }
+        for bad in ["/*/", "/* x", "/*", "/", " [[/*"] {
+            let src = format!("{bad} 1");
+            assert_eq!(
+                get_err(&src, &[]),
+                crate::from_str(&src).unwrap_err(),
+                "{bad:?}"
+            );
+            assert_eq!(
+                get_err(&src, &["a"]),
+                crate::from_str(&src).unwrap_err(),
+                "{bad:?}"
+            );
         }
     }
 }
