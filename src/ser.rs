@@ -1411,7 +1411,7 @@ impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
     /// because it would emit `NaN`/`inf` otherwise.
     #[inline(always)]
     fn write_f64(&mut self, n: f64) {
-        if n.is_finite() {
+        if finite_f64(n) {
             let mut buffer = zmij::Buffer::new();
             self.out.extend_float(buffer.format_finite(n).as_bytes());
         } else {
@@ -1422,7 +1422,7 @@ impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
     /// [`write_f64`] with a separator byte written together with the number.
     #[inline(always)]
     fn write_f64_separated(&mut self, n: f64, sep: u8) {
-        if n.is_finite() {
+        if finite_f64(n) {
             let mut buffer = zmij::Buffer::new();
             self.out
                 .extend_separated(sep, buffer.format_finite(n).as_bytes());
@@ -1434,7 +1434,7 @@ impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
     /// [`write_f64_separated`] with a closing bracket after the number.
     #[inline(always)]
     fn write_f64_separated_closed(&mut self, n: f64, sep: u8, close: u8) {
-        if n.is_finite() {
+        if finite_f64(n) {
             let mut buffer = zmij::Buffer::new();
             self.out
                 .extend_separated_closed(sep, buffer.format_finite(n).as_bytes(), close);
@@ -1447,7 +1447,7 @@ impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
     /// [`write_f64`] with `sep` and an opening bracket in front of the number.
     #[inline(always)]
     fn write_f64_separated_opened(&mut self, n: f64, sep: u8, open: u8) {
-        if n.is_finite() {
+        if finite_f64(n) {
             let mut buffer = zmij::Buffer::new();
             self.out
                 .extend_separated_opened(sep, open, buffer.format_finite(n).as_bytes());
@@ -1462,7 +1462,7 @@ impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
     /// write. Non-finite values fall back to the individual writers.
     #[inline(always)]
     fn write_f64_pair_separated(&mut self, a: f64, b: f64) {
-        if a.is_finite() && b.is_finite() {
+        if finite_f64(a) && finite_f64(b) {
             let mut buffer_a = zmij::Buffer::new();
             let first = buffer_a.format_finite(a).as_bytes();
             let mut buffer_b = zmij::Buffer::new();
@@ -1507,7 +1507,7 @@ impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
     #[cfg_attr(not(feature = "serde"), allow(dead_code))]
     #[inline]
     fn write_f32(&mut self, n: f32) {
-        if n.is_finite() {
+        if n.abs() <= f32::MAX {
             let mut buffer = zmij::Buffer::new();
             self.out.extend(buffer.format_finite(n).as_bytes());
         } else {
@@ -1566,16 +1566,42 @@ unsafe fn try_copy_clean(out: *mut u8, bytes: &[u8], simd_clean: CleanFn) -> usi
         } else if len < SIMD_CLEAN_MIN {
             copy_clean_mid(out, bytes)
         } else {
+            #[cfg(target_arch = "x86_64")]
+            if len < 32 {
+                return copy_clean_wide(out, bytes);
+            }
             simd_clean(out, bytes)
         }
     }
 }
 
-/// SWAR clean scan and copy for strings shorter than one word: pad with
-/// spaces in a local word so the tail takes the same SWAR test, then store
-/// the padded word in the reserved tail slack. On dirty the first flagged
-/// byte index is returned (bytes above a true control byte can be flagged by
-/// the borrow chain, never below the first dangerous byte).
+/// Dangerous-byte bits of a 16-byte vector: bit `i` is set when lane `i` is
+/// below `0x20` or is `"` or `\`. Baseline SSE2 scans all 16 lanes at once.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn dangerous_lanes(v: core::arch::x86_64::__m128i) -> u32 {
+    use core::arch::x86_64::{
+        _mm_cmpeq_epi8, _mm_min_epu8, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
+    };
+    // SAFETY: SSE2 is part of the x86_64 baseline; every intrinsic above is
+    // available without runtime detection.
+    unsafe {
+        let control = _mm_min_epu8(v, _mm_set1_epi8(0x1f));
+        let escape = _mm_or_si128(
+            _mm_or_si128(
+                _mm_cmpeq_epi8(control, v),
+                _mm_cmpeq_epi8(v, _mm_set1_epi8(b'"'.cast_signed())),
+            ),
+            _mm_cmpeq_epi8(v, _mm_set1_epi8(b'\\'.cast_signed())),
+        );
+        _mm_movemask_epi8(escape).cast_unsigned()
+    }
+}
+
+/// Clean scan and copy for strings shorter than one word: pad with spaces in
+/// a local word so the tail takes the same byte test, then store the padded
+/// word in the reserved tail slack. On dirty the first flagged byte index is
+/// returned; otherwise returns [`CLEAN_STRING`].
 ///
 /// # Safety
 ///
@@ -1586,19 +1612,37 @@ unsafe fn copy_clean_short(out: *mut u8, bytes: &[u8]) -> usize {
     unsafe {
         let mut chunk = [b' '; 8];
         copy_bytes(chunk.as_mut_ptr(), bytes);
-        out.cast::<[u8; 8]>().write_unaligned(chunk);
-        let mask = dangerous_mask(u64::from_le_bytes(chunk));
-        if mask == 0 {
-            CLEAN_STRING
-        } else {
-            (mask.trailing_zeros() as usize) >> 3
+        #[cfg(target_arch = "x86_64")]
+        {
+            use core::arch::x86_64::{_mm_loadl_epi64, _mm_storel_epi64};
+            // The load zero-fills the upper half; only the low eight lanes
+            // hold string bytes, so the mask is masked down to them.
+            let v = _mm_loadl_epi64(chunk.as_ptr().cast());
+            _mm_storel_epi64(out.cast(), v);
+            let mask = dangerous_lanes(v) & 0xff;
+            if mask == 0 {
+                CLEAN_STRING
+            } else {
+                mask.trailing_zeros() as usize
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            out.cast::<[u8; 8]>().write_unaligned(chunk);
+            let mask = dangerous_mask(u64::from_le_bytes(chunk));
+            if mask == 0 {
+                CLEAN_STRING
+            } else {
+                (mask.trailing_zeros() as usize) >> 3
+            }
         }
     }
 }
 
-/// SWAR clean scan and copy for 8..=15 byte strings: check the first word,
-/// then the overlapping last word. On dirty the first flagged byte position
-/// is returned; otherwise returns [`CLEAN_STRING`].
+/// Clean scan and copy for 8..=15 byte strings: cover the slice with the
+/// first and the overlapping last eight-byte word, tested by one baseline
+/// SSE2 compare on x86_64. On dirty the first flagged byte position is
+/// returned; otherwise returns [`CLEAN_STRING`].
 ///
 /// # Safety
 ///
@@ -1607,29 +1651,90 @@ unsafe fn copy_clean_short(out: *mut u8, bytes: &[u8]) -> usize {
 unsafe fn copy_clean_mid(out: *mut u8, bytes: &[u8]) -> usize {
     // SAFETY: the string holds at least 8 bytes at both ends.
     unsafe {
-        let len = bytes.len();
-        let src = bytes.as_ptr();
-        let head = src.cast::<[u8; 8]>().read_unaligned();
-        out.cast::<[u8; 8]>().write_unaligned(head);
-        let head_mask = dangerous_mask(u64::from_le_bytes(head));
-        if head_mask != 0 {
-            return (head_mask.trailing_zeros() as usize) >> 3;
+        #[cfg(target_arch = "x86_64")]
+        {
+            use core::arch::x86_64::{_mm_loadl_epi64, _mm_storel_epi64, _mm_unpacklo_epi64};
+            let len = bytes.len();
+            let src = bytes.as_ptr();
+            let head = _mm_loadl_epi64(src.cast());
+            let tail = _mm_loadl_epi64(src.add(len - 8).cast());
+            _mm_storel_epi64(out.cast(), head);
+            _mm_storel_epi64(out.add(len - 8).cast(), tail);
+            // Low lane bits cover the head word, high lane bits the tail
+            // word. Bytes shared by both words are reported by the head
+            // mask first, so a clean head leaves only tail-only positions.
+            let bits = dangerous_lanes(_mm_unpacklo_epi64(head, tail));
+            if bits == 0 {
+                CLEAN_STRING
+            } else if bits & 0xff != 0 {
+                (bits & 0xff).trailing_zeros() as usize
+            } else {
+                len - 8 + ((bits >> 8).trailing_zeros() as usize)
+            }
         }
-        if len == 8 {
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let len = bytes.len();
+            let src = bytes.as_ptr();
+            let head = src.cast::<[u8; 8]>().read_unaligned();
+            out.cast::<[u8; 8]>().write_unaligned(head);
+            let head_mask = dangerous_mask(u64::from_le_bytes(head));
+            if head_mask != 0 {
+                return (head_mask.trailing_zeros() as usize) >> 3;
+            }
+            if len == 8 {
+                return CLEAN_STRING;
+            }
+            let tail = src.add(len - 8).cast::<[u8; 8]>().read_unaligned();
+            out.add(len - 8).cast::<[u8; 8]>().write_unaligned(tail);
+            let tail_mask = dangerous_mask(u64::from_le_bytes(tail));
+            if tail_mask != 0 {
+                return len - 8 + ((tail_mask.trailing_zeros() as usize) >> 3);
+            }
+            CLEAN_STRING
+        }
+    }
+}
+
+/// Clean scan and copy for 16..=31 byte strings: the first and the
+/// overlapping last 16-byte word cover the slice, both checked by baseline
+/// SSE2 in one compare each. On dirty the first flagged byte position is
+/// returned; otherwise returns [`CLEAN_STRING`].
+///
+/// # Safety
+///
+/// `out` must have room for `bytes.len()` bytes and must not overlap `bytes`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn copy_clean_wide(out: *mut u8, bytes: &[u8]) -> usize {
+    use core::arch::x86_64::{_mm_loadu_si128, _mm_storeu_si128};
+    let len = bytes.len();
+    let src = bytes.as_ptr();
+    // SAFETY: `len` is 16..=31, so both 16-byte loads stay inside the slice
+    // and both stores inside the caller's reservation.
+    unsafe {
+        let head = _mm_loadu_si128(src.cast());
+        _mm_storeu_si128(out.cast(), head);
+        let head_bits = dangerous_lanes(head);
+        if head_bits != 0 {
+            return head_bits.trailing_zeros() as usize;
+        }
+        if len == 16 {
             return CLEAN_STRING;
         }
-        let tail = src.add(len - 8).cast::<[u8; 8]>().read_unaligned();
-        out.add(len - 8).cast::<[u8; 8]>().write_unaligned(tail);
-        let tail_mask = dangerous_mask(u64::from_le_bytes(tail));
-        if tail_mask != 0 {
-            return len - 8 + ((tail_mask.trailing_zeros() as usize) >> 3);
+        let tail = _mm_loadu_si128(src.add(len - 16).cast());
+        _mm_storeu_si128(out.add(len - 16).cast(), tail);
+        let tail_bits = dangerous_lanes(tail);
+        if tail_bits != 0 {
+            return len - 16 + tail_bits.trailing_zeros() as usize;
         }
         CLEAN_STRING
     }
 }
 
-/// Strings at least this long take the SIMD scan: shorter strings do not
-/// amortize the per-call feature dispatch.
+/// Strings at least this long take the runtime-selected SIMD kernel: shorter
+/// strings do not amortize the per-call feature dispatch. x86_64 scans
+/// 16..=31 bytes inline with baseline SSE2 before falling back to the kernel.
 const SIMD_CLEAN_MIN: usize = 16;
 
 /// Type-erased clean-string kernel selected once per serialization.
@@ -2103,6 +2208,13 @@ unsafe fn escape_byte(w: *mut u8, byte: u8) -> *mut u8 {
         w.cast::<u64>().write_unaligned(entry.to_le());
         w.add((entry >> 56) as usize)
     }
+}
+
+/// Finite test for the float writers: `abs(n) <= MAX` holds for finite values
+/// only, since NaN fails the comparison and both infinities exceed the bound.
+#[inline(always)]
+fn finite_f64(n: f64) -> bool {
+    n.abs() <= f64::MAX
 }
 
 /// Nonzero in the high bit of every byte that is zero in `x`, the SWAR
