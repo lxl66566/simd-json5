@@ -303,6 +303,15 @@ fn deliver<'a>(stack: &mut Vec<Frame<'a>>, root: &mut Option<Value<'a>>, v: Valu
             items,
             after_element,
         }) => {
+            if items.capacity() == 0 {
+                // First push on an empty array otherwise goes through the
+                // generic growth routine for the initial capacity; allocate
+                // that first block directly. Empty arrays still allocate
+                // nothing. The old vector owns no allocation, so overwriting
+                // it skips the drop glue the assignment would emit.
+                // SAFETY: `capacity == 0` means the vector owns no storage.
+                unsafe { core::ptr::write(items, Vec::with_capacity(4)) };
+            }
             items.push(v);
             *after_element = true;
         },
