@@ -167,7 +167,11 @@ pub(crate) fn build<'a>(bytes: &'a [u8], index: &[u32], spans: &[Span]) -> Resul
         // SAFETY: `off` is a stage-1 entry over this same `bytes`.
         debug_assert!(off < bytes.len());
         let b = unsafe { *bytes.get_unchecked(off) };
-        match BYTE_CLASS[b as usize] {
+        let class = BYTE_CLASS[b as usize];
+        // SAFETY: every BYTE_CLASS entry is in 0..=7, so the dispatch jump
+        // table needs no range check.
+        unsafe { core::hint::assert_unchecked(class <= 7) };
+        match class {
             0 => {
                 // SAFETY: `top` points at the live innermost frame.
                 check_value_position(unsafe { &*top }, off)?;
@@ -379,8 +383,8 @@ pub(crate) fn build<'a>(bytes: &'a [u8], index: &[u32], spans: &[Span]) -> Resul
                 check_value_position(unsafe { &*top }, off)?;
                 let v = if number::is_num_start(b) {
                     number::parse_at(bytes, off)?
-                } else if let Some(v) = keyword_value(bytes, off, b) {
-                    v
+                } else if let Some(k) = keyword_value(bytes, off, b) {
+                    k.into_value()
                 } else {
                     let end = token_end(bytes, off);
                     token_value(&bytes[off..end], off)?
@@ -412,8 +416,8 @@ fn finish_root<'a>(index: &[u32], next: usize, value: Value<'a>) -> Result<Value
 fn parse_bare_value(bytes: &[u8], off: usize, b: u8) -> Result<Value<'static>> {
     if number::is_num_start(b) {
         number::parse_at(bytes, off)
-    } else if let Some(v) = keyword_value(bytes, off, b) {
-        Ok(v)
+    } else if let Some(k) = keyword_value(bytes, off, b) {
+        Ok(k.into_value())
     } else {
         let end = token_end(bytes, off);
         token_value(&bytes[off..end], off)
@@ -486,7 +490,9 @@ fn deliver_array_fast<'a>(top: &mut Frame<'a>, v: Value<'a>) {
 /// through the generic growth routine for the initial capacity; allocate that
 /// first block directly. Empty arrays still allocate nothing. The old vector
 /// owns no allocation, so overwriting it skips the drop glue the assignment
-/// would emit.
+/// would emit. Past 16 elements the capacity quadruples, cutting the
+/// reallocation and element copies of large arrays; shorter arrays keep
+/// doubling so common small arrays stay compact.
 #[inline]
 fn push_array_item<'a>(items: &mut Vec<Value<'a>>, after_element: &mut bool, v: Value<'a>) {
     let len = items.len();
@@ -495,6 +501,8 @@ fn push_array_item<'a>(items: &mut Vec<Value<'a>>, after_element: &mut bool, v: 
             // SAFETY: `len == capacity == 0` means the vector owns no
             // storage.
             unsafe { core::ptr::write(items, Vec::with_capacity(4)) };
+        } else if len >= 16 {
+            items.reserve(len.saturating_mul(3));
         } else {
             items.reserve(1);
         }
@@ -509,11 +517,32 @@ fn push_array_item<'a>(items: &mut Vec<Value<'a>>, after_element: &mut bool, v: 
     *after_element = true;
 }
 
+/// A keyword literal decoded by [`keyword_value`]: returned compactly instead
+/// of an `Option<Value>`, whose large return slot would be written in full on
+/// every match.
+#[derive(Clone, Copy)]
+enum Keyword {
+    Null,
+    Bool(bool),
+}
+
+impl Keyword {
+    /// Out of line so building `Value` here does not change the register
+    /// allocation of the stage-2 hot loop's number path.
+    #[inline(never)]
+    fn into_value(self) -> Value<'static> {
+        match self {
+            Self::Null => Value::Null,
+            Self::Bool(b) => Value::Bool(b),
+        }
+    }
+}
+
 /// Interpret `true` / `false` / `null` keywords by direct comparison at the
 /// entry offset, skipping the token_end scan and slice. `None` for anything
 /// else (numbers, longer or shorter misspellings), which falls back to
 /// [`token_value`] for the exact canonical behavior.
-fn keyword_value(bytes: &[u8], off: usize, first: u8) -> Option<Value<'static>> {
+fn keyword_value(bytes: &[u8], off: usize, first: u8) -> Option<Keyword> {
     const TRUE: u32 = u32::from_le_bytes(*b"true");
     const NULL: u32 = u32::from_le_bytes(*b"null");
     const FALS: u32 = u32::from_le_bytes(*b"fals");
@@ -545,9 +574,9 @@ fn keyword_value(bytes: &[u8], off: usize, first: u8) -> Option<Value<'static>> 
         Some(_) => false,
     };
     whole.then_some(match first {
-        b't' => Value::Bool(true),
-        b'f' => Value::Bool(false),
-        _ => Value::Null,
+        b't' => Keyword::Bool(true),
+        b'f' => Keyword::Bool(false),
+        _ => Keyword::Null,
     })
 }
 
