@@ -15,11 +15,23 @@ use fearless_simd::{Level, Simd, SimdBase, dispatch, prelude::*};
 use crate::{
     Error, Result,
     parser::{
-        number::is_num_start,
         stage1::{CLASSES, class, decode_seq, is_unicode_whitespace, skip_comment, token_end},
         stage2,
     },
     value::{MAX_DEPTH, Str, Value},
+};
+
+/// Number-start bytes (`number::is_num_start`) cached in a byte table: the
+/// walk probes it at every bare token.
+#[allow(clippy::cast_possible_truncation)] // b is the table index, 0..=255
+static NUM_START: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut b = 0_usize;
+    while b < 256 {
+        t[b] = matches!(b as u8, b'0'..=b'9' | b'+' | b'-' | b'.');
+        b += 1;
+    }
+    t
 };
 
 /// Syntax-error constructor. Cold: keeps the error paths out of the hot
@@ -71,7 +83,10 @@ impl ContainerRanges {
     }
 
     fn close(&mut self, slot: usize, end: usize) {
-        self.0[slot].1 = end;
+        debug_assert!(slot < self.0.len());
+        // SAFETY: `slot` was returned by `open` on this table, which only
+        // appends, so it stays in bounds.
+        unsafe { self.0.get_unchecked_mut(slot).1 = end };
     }
 
     /// End offset of the container opening at `open`, if recorded and closed.
@@ -143,9 +158,11 @@ fn load_native<S: Simd>(simd: S, bytes: &[u8], at: usize) -> S::u8s {
 #[allow(clippy::inline_always)]
 #[inline(always)]
 fn skip_ascii_ws_simd<S: Simd>(simd: S, bytes: &[u8], mut i: usize) -> usize {
+    debug_assert!(i < bytes.len());
     // A single space is the common separator in pretty-printed output;
     // stop before the vector scanner when a non-whitespace byte follows.
-    if bytes[i] == b' ' {
+    // SAFETY: callers stand on a whitespace byte inside `bytes`.
+    if unsafe { *bytes.get_unchecked(i) } == b' ' {
         let next = i + 1;
         if next == bytes.len() {
             return next;
@@ -187,18 +204,15 @@ fn skip_ascii_ws_simd<S: Simd>(simd: S, bytes: &[u8], mut i: usize) -> usize {
 fn num_token_end_simd<S: Simd>(simd: S, bytes: &[u8], mut i: usize) -> usize {
     let width = <S::u8s as SimdBase<S>>::LEN;
     let c9 = <S::u8s as SimdBase<S>>::splat(simd, b'9');
+    let star = <S::u8s as SimdBase<S>>::splat(simd, b'*');
+    let comma = <S::u8s as SimdBase<S>>::splat(simd, b',');
     let slash = <S::u8s as SimdBase<S>>::splat(simd, b'/');
-    let dot = <S::u8s as SimdBase<S>>::splat(simd, b'.');
-    let plus = <S::u8s as SimdBase<S>>::splat(simd, b'+');
-    let minus = <S::u8s as SimdBase<S>>::splat(simd, b'-');
     let lower_e = <S::u8s as SimdBase<S>>::splat(simd, b'e');
     let fold_bit = <S::u8s as SimdBase<S>>::splat(simd, 0x20);
     while i + width <= bytes.len() {
         let v = load_native(simd, bytes, i);
-        let mask = (v.simd_le(c9) & !v.simd_le(slash))
-            | v.simd_eq(dot)
-            | v.simd_eq(plus)
-            | v.simd_eq(minus)
+        // `0x2B..=0x39` minus `,` and `/` is `+ - .` and the digits.
+        let mask = (v.simd_le(c9) & !v.simd_le(star) & !v.simd_eq(comma) & !v.simd_eq(slash))
             | (v | fold_bit).simd_eq(lower_e);
         let off = (!mask.to_bitmask()).trailing_zeros() as usize;
         if off >= width {
@@ -224,26 +238,23 @@ fn num_token_end_simd<S: Simd>(simd: S, bytes: &[u8], mut i: usize) -> usize {
 fn token_end_simd<S: Simd>(simd: S, bytes: &[u8], mut i: usize) -> usize {
     let width = <S::u8s as SimdBase<S>>::LEN;
     let c9 = <S::u8s as SimdBase<S>>::splat(simd, b'9');
+    let star = <S::u8s as SimdBase<S>>::splat(simd, b'*');
+    let comma = <S::u8s as SimdBase<S>>::splat(simd, b',');
     let slash = <S::u8s as SimdBase<S>>::splat(simd, b'/');
     let cz = <S::u8s as SimdBase<S>>::splat(simd, b'z');
     let backtick = <S::u8s as SimdBase<S>>::splat(simd, b'`');
     let fold_bit = <S::u8s as SimdBase<S>>::splat(simd, 0x20);
     let dollar = <S::u8s as SimdBase<S>>::splat(simd, b'$');
     let under = <S::u8s as SimdBase<S>>::splat(simd, b'_');
-    let plus = <S::u8s as SimdBase<S>>::splat(simd, b'+');
-    let minus = <S::u8s as SimdBase<S>>::splat(simd, b'-');
-    let dot = <S::u8s as SimdBase<S>>::splat(simd, b'.');
     let backslash = <S::u8s as SimdBase<S>>::splat(simd, b'\\');
     while i + width <= bytes.len() {
         let v = load_native(simd, bytes, i);
         let folded = v | fold_bit;
-        let mask = (v.simd_le(c9) & !v.simd_le(slash))
+        // `0x2B..=0x39` minus `,` and `/` is `+ - .` and the digits.
+        let mask = (v.simd_le(c9) & !v.simd_le(star) & !v.simd_eq(comma) & !v.simd_eq(slash))
             | (folded.simd_le(cz) & !folded.simd_le(backtick))
             | v.simd_eq(dollar)
             | v.simd_eq(under)
-            | v.simd_eq(plus)
-            | v.simd_eq(minus)
-            | v.simd_eq(dot)
             | v.simd_eq(backslash);
         let off = (!mask.to_bitmask()).trailing_zeros() as usize;
         if off >= width {
@@ -803,7 +814,7 @@ fn value_range_impl<S: Simd>(
                         // Consume a directly following comma here: it leaves
                         // the array expecting its next element, the same
                         // state the comma arm would, minus a dispatch round.
-                        if bytes.get(i) == Some(&b',') {
+                        if matches!(bytes.get(i), Some(b',')) {
                             *after_element = false;
                             i += 1;
                         } else {
@@ -811,7 +822,7 @@ fn value_range_impl<S: Simd>(
                         }
                     },
                     Some(Open::Object { state, .. }) => {
-                        if bytes.get(i) == Some(&b',') {
+                        if matches!(bytes.get(i), Some(b',')) {
                             *state = ObjState::KeyOrClose;
                             i += 1;
                         } else {
@@ -864,7 +875,7 @@ fn value_range_impl<S: Simd>(
                 let end = match stack.last_mut() {
                     Some(Open::Object { state, .. }) if *state == ObjState::KeyOrClose => {
                         let end = string_end_simd(simd, bytes, i, b)?;
-                        if bytes.get(end) == Some(&b':') {
+                        if matches!(bytes.get(end), Some(b':')) {
                             *state = ObjState::Value;
                             end + 1
                         } else {
@@ -877,7 +888,7 @@ fn value_range_impl<S: Simd>(
                             return Err(syntax("expected ',' or ']'", i));
                         }
                         let end = string_end_simd(simd, bytes, i, b)?;
-                        if bytes.get(end) == Some(&b',') {
+                        if matches!(bytes.get(end), Some(b',')) {
                             end + 1
                         } else {
                             *after_element = true;
@@ -887,7 +898,7 @@ fn value_range_impl<S: Simd>(
                     Some(Open::Object { state, .. }) => match *state {
                         ObjState::Value => {
                             let end = string_end_simd(simd, bytes, i, b)?;
-                            if bytes.get(end) == Some(&b',') {
+                            if matches!(bytes.get(end), Some(b',')) {
                                 *state = ObjState::KeyOrClose;
                                 end + 1
                             } else {
@@ -910,7 +921,7 @@ fn value_range_impl<S: Simd>(
                 // A bare token: consumed as one run. Keys accept only
                 // identifier starts; every value position accepts any token
                 // run (spelling is validated by the accessors).
-                let mut end = if is_num_start(b) {
+                let mut end = if NUM_START[b as usize] {
                     num_token_end_simd(simd, bytes, i)
                 } else {
                     token_end_simd(simd, bytes, i)
@@ -920,7 +931,7 @@ fn value_range_impl<S: Simd>(
                         if matches!(b, b'+' | b'-' | b'.' | b'0'..=b'9') {
                             return Err(syntax("expected identifier or string key", i));
                         }
-                        if bytes.get(end) == Some(&b':') {
+                        if matches!(bytes.get(end), Some(b':')) {
                             *state = ObjState::Value;
                             end += 1;
                         } else {
@@ -931,7 +942,7 @@ fn value_range_impl<S: Simd>(
                         if *after_element {
                             return Err(syntax("expected ',' or ']'", i));
                         }
-                        if bytes.get(end) == Some(&b',') {
+                        if matches!(bytes.get(end), Some(b',')) {
                             end += 1;
                         } else {
                             *after_element = true;
@@ -939,7 +950,7 @@ fn value_range_impl<S: Simd>(
                     },
                     Some(Open::Object { state, .. }) => match *state {
                         ObjState::Value => {
-                            if bytes.get(end) == Some(&b',') {
+                            if matches!(bytes.get(end), Some(b',')) {
                                 *state = ObjState::KeyOrClose;
                                 end += 1;
                             } else {
@@ -1016,62 +1027,65 @@ fn value_end_impl<S: Simd>(
             let lc = <S::u8s as SimdBase<S>>::splat(simd, b'{');
             let rc = <S::u8s as SimdBase<S>>::splat(simd, b'}');
             let sq_slash = <S::u8s as SimdBase<S>>::splat(simd, b'\'');
+            // Last start offset with room for a full vector; `None` when the
+            // input is narrower than one.
+            let limit = bytes.len().checked_sub(width);
             'scan: loop {
                 // Apply every bracket bit in the loaded vector before moving
                 // on; a quote or comment slash ends the batch because its
                 // extent can cross the vector and mask later hits.
-                while i + width <= bytes.len() {
-                    let v = load_native(simd, bytes, i);
-                    let folded = v | fold_bit;
-                    let quote_or_slash = (v & clear_bit3).simd_eq(sq_slash);
-                    let special = v.simd_eq(dq) | quote_or_slash;
-                    let open = folded.simd_eq(lc);
-                    let close = folded.simd_eq(rc);
-                    let special_bits = special.to_bitmask();
-                    let open_bits = open.to_bitmask();
-                    let close_bits = close.to_bitmask();
-                    let mut bits = special_bits | open_bits | close_bits;
-                    // A bracket-only vector whose closer count cannot drain
-                    // the open depth updates the whole vector at once; the
-                    // open and close bitmasks are already decoded here.
-                    if bits != 0 && special_bits == 0 {
-                        let closes = close_bits.count_ones() as usize;
-                        if depth > closes {
-                            let opens = open_bits.count_ones() as usize;
-                            depth = depth + opens - closes;
-                            i += width;
-                            continue;
-                        }
-                    }
-                    while bits != 0 {
-                        let at = i + (bits.trailing_zeros() as usize);
-                        // SAFETY: `at` is an in-bounds lane of the loaded vector.
-                        let b = unsafe { *bytes.get_unchecked(at) };
-                        // The mask only matches brackets, quotes and `/`.
-                        // Bracket bytes are `[` and above, with bit 1 set on
-                        // openers (`{`, `[`) and clear on closers (`}`, `]`);
-                        // below `[`, bit 3 is clear on the quotes.
-                        if b >= b'[' {
-                            if b & 0x02 != 0 {
-                                depth += 1;
-                                bits &= bits - 1;
-                            } else {
-                                depth -= 1;
-                                if depth == 0 {
-                                    return Ok(at + 1);
-                                }
-                                bits &= bits - 1;
+                if let Some(limit) = limit {
+                    while i <= limit {
+                        let v = load_native(simd, bytes, i);
+                        let folded = v | fold_bit;
+                        let quote_or_slash = (v & clear_bit3).simd_eq(sq_slash);
+                        let special = v.simd_eq(dq) | quote_or_slash;
+                        let open = folded.simd_eq(lc);
+                        let close = folded.simd_eq(rc);
+                        let special_bits = special.to_bitmask();
+                        let open_bits = open.to_bitmask();
+                        let close_bits = close.to_bitmask();
+                        // A vector without quotes or comment slashes updates the
+                        // whole depth in one step when its closers cannot drain it.
+                        if special_bits == 0 {
+                            let closes = close_bits.count_ones() as usize;
+                            if depth > closes {
+                                depth = depth + open_bits.count_ones() as usize - closes;
+                                i += width;
+                                continue;
                             }
-                        } else if b & 0x08 == 0 {
-                            i = string_end_simd(simd, bytes, at, b)?;
-                            continue 'scan;
-                        } else {
-                            // Validated input only uses `/` to open a comment.
-                            i = skip_comment_fast(bytes, at)?;
-                            continue 'scan;
                         }
+                        let mut bits = special_bits | open_bits | close_bits;
+                        while bits != 0 {
+                            let at = i + (bits.trailing_zeros() as usize);
+                            // SAFETY: `at` is an in-bounds lane of the loaded vector.
+                            let b = unsafe { *bytes.get_unchecked(at) };
+                            // The mask only matches brackets, quotes and `/`.
+                            // Bracket bytes are `[` and above, with bit 1 set on
+                            // openers (`{`, `[`) and clear on closers (`}`, `]`);
+                            // below `[`, bit 3 is clear on the quotes.
+                            if b >= b'[' {
+                                if b & 0x02 != 0 {
+                                    depth += 1;
+                                    bits &= bits - 1;
+                                } else {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        return Ok(at + 1);
+                                    }
+                                    bits &= bits - 1;
+                                }
+                            } else if b & 0x08 == 0 {
+                                i = string_end_simd(simd, bytes, at, b)?;
+                                continue 'scan;
+                            } else {
+                                // Validated input only uses `/` to open a comment.
+                                i = skip_comment_fast(bytes, at)?;
+                                continue 'scan;
+                            }
+                        }
+                        i += width;
                     }
-                    i += width;
                 }
                 let Some((b, at)) = next_container_special(bytes, i) else {
                     return Err(Error::UnexpectedEof {
@@ -1097,7 +1111,7 @@ fn value_end_impl<S: Simd>(
             }
         },
         quote @ (b'"' | b'\'') => string_end_simd(simd, bytes, from, quote),
-        _ => Ok(if is_num_start(bytes[from]) {
+        _ => Ok(if NUM_START[bytes[from] as usize] {
             num_token_end_simd(simd, bytes, from)
         } else {
             token_end_simd(simd, bytes, from)
@@ -1526,6 +1540,17 @@ mod tests {
 
     fn get_ok<'a>(src: &'a str, path: &[&str]) -> Option<LazyValue<'a>> {
         get(src, path).unwrap()
+    }
+
+    #[test]
+    fn num_start_table_matches_number_module() {
+        for b in 0..=u8::MAX {
+            assert_eq!(
+                NUM_START[b as usize],
+                crate::parser::number::is_num_start(b),
+                "byte {b:#04x}"
+            );
+        }
     }
 
     fn get_err(src: &str, path: &[&str]) -> Error {
