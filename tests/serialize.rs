@@ -116,6 +116,65 @@ fn object_containers_after_keys_match_serde_json() {
     assert_eq!(format!("{value}"), expected);
 }
 
+/// Null and boolean object values write into the slack reserved by the
+/// preceding key write; first and later entries, clean keys and short or long
+/// dirty keys must match serde_json and the streaming `Display` fallback.
+#[test]
+fn object_literals_after_keys_match_serde_json() {
+    let long_dirty: String = format!("{}quote{}", "k".repeat(300), "\"");
+    let value = Value::Object(
+        [
+            (Str::Static("first"), Value::Null),
+            (Str::Dynamic("a\"b".to_owned()), Value::Bool(true)),
+            (Str::Static("plain"), Value::Bool(false)),
+            (Str::Dynamic("ctrl\u{1}".to_owned()), Value::Null),
+            (Str::Dynamic(long_dirty), Value::Bool(true)),
+            (Str::Static("tail"), Value::Bool(false)),
+        ]
+        .into_iter()
+        .collect::<Map<'_>>(),
+    );
+    let expected = serde_json::to_string(&to_serde(&value)).unwrap();
+    assert_eq!(to_string(&value), expected);
+    assert_eq!(String::from_utf8(to_vec(&value)).unwrap(), expected);
+    assert_eq!(format!("{value}"), expected);
+    assert_eq!(
+        to_string_pretty(&value),
+        serde_json::to_string_pretty(&to_serde(&value)).unwrap()
+    );
+}
+
+/// Compact arrays that start with a float take a dedicated loop; the last
+/// float (if any) carries the closing bracket in the same reserved write,
+/// including non-finite literals, single-element arrays and non-float tails.
+#[test]
+fn compact_float_arrays_match_reference() {
+    let cases = [
+        (vec![], "[]"),
+        (vec![Value::F64(1.5)], "[1.5]"),
+        (vec![Value::F64(1.5), Value::F64(-2.25)], "[1.5,-2.25]"),
+        (vec![Value::F64(1.5), Value::I64(2)], "[1.5,2]"),
+        (
+            vec![Value::F64(1.5), Value::F64(f64::INFINITY)],
+            "[1.5,Infinity]",
+        ),
+        (
+            vec![Value::F64(f64::NAN), Value::F64(2.0), Value::F64(3.5)],
+            "[NaN,2.0,3.5]",
+        ),
+        (
+            vec![Value::F64(1e300), Value::F64(-0.0), Value::Bool(true)],
+            "[1e+300,-0.0,true]",
+        ),
+        (vec![Value::F64(1.5), Value::Object(Map::new())], "[1.5,{}]"),
+    ];
+    for (items, expected) in cases {
+        let value = Value::Array(items);
+        assert_eq!(to_string(&value), expected);
+        assert_eq!(format!("{value}"), expected);
+    }
+}
+
 #[test]
 fn scalars() {
     assert_eq!(to_string(&Value::Null), "null");

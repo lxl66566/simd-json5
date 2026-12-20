@@ -149,12 +149,28 @@ trait Sink {
         self.push(byte);
     }
 
+    /// Write `bytes` (at most 5) into the slack reserved by the immediately
+    /// preceding [`Sink::write_key`] or [`Sink::write_key_separated`] call.
+    /// Sinks without reserved slack keep the checked `extend` behavior.
+    #[inline]
+    fn extend_after_key(&mut self, bytes: &[u8]) {
+        self.extend(bytes);
+    }
+
     /// Write `bytes` as a quoted, escaped string. Returns `false` when the
     /// sink cannot write directly; the caller then appends through `push` and
     /// `extend`.
     fn write_string(&mut self, bytes: &[u8]) -> bool {
         let _ = bytes;
         false
+    }
+
+    /// Write `sep`, `bytes` and `close`. Sinks with a cursor fuse all three
+    /// into one reserved write; the default keeps the three-step behavior.
+    #[inline]
+    fn extend_separated_closed(&mut self, sep: u8, bytes: &[u8], close: u8) {
+        self.extend_separated(sep, bytes);
+        self.push(close);
     }
 
     /// Write `sep` followed by `bytes` as a quoted, escaped string. Returns
@@ -255,9 +271,10 @@ impl VecSink {
         // SAFETY: `buf[..start]` is initialized.
         unsafe { self.buf.set_len(start) };
         write_escaped_append(&mut self.buf, bytes);
-        // Keep two bytes of slack (the colon and a following container
-        // opener) so `push_after_key` stays sound after the overflow fallback.
-        self.buf.reserve(2);
+        // Keep slack for the colon and a following container opener or short
+        // literal so `push_after_key` / `extend_after_key` stay sound after
+        // the overflow fallback.
+        self.buf.reserve(7);
         self.reload_cursor();
     }
 
@@ -368,6 +385,22 @@ impl VecSink {
         }
     }
 
+    #[inline]
+    fn extend_separated_closed(&mut self, sep: u8, bytes: &[u8], close: u8) {
+        let len = bytes.len() + 2;
+        if self.remaining() < len {
+            self.grow(len);
+        }
+        // SAFETY: the check above guarantees room for the separator, `bytes`
+        // and the closing byte, and `bytes` cannot overlap the allocation.
+        unsafe {
+            *self.ptr = sep;
+            copy_bytes(self.ptr.add(1), bytes);
+            *self.ptr.add(len - 1) = close;
+            self.ptr = self.ptr.add(len);
+        }
+    }
+
     #[inline(always)]
     fn push_after_key(&mut self, byte: u8) {
         // SAFETY: `write_key` / `write_key_separated` reserved `len + 10`
@@ -377,6 +410,17 @@ impl VecSink {
         unsafe {
             *self.ptr = byte;
             self.ptr = self.ptr.add(1);
+        }
+    }
+
+    #[inline(always)]
+    fn extend_after_key(&mut self, bytes: &[u8]) {
+        debug_assert!(bytes.len() <= 5);
+        // SAFETY: the key write leaves at least 6 spare bytes after its
+        // separator, and `bytes` is one of the short literal spellings.
+        unsafe {
+            copy_bytes(self.ptr, bytes);
+            self.ptr = self.ptr.add(bytes.len());
         }
     }
 
@@ -449,8 +493,18 @@ impl Sink for VecSink {
     }
 
     #[inline]
+    fn extend_separated_closed(&mut self, sep: u8, bytes: &[u8], close: u8) {
+        Self::extend_separated_closed(self, sep, bytes, close);
+    }
+
+    #[inline]
     fn push_after_key(&mut self, byte: u8) {
         Self::push_after_key(self, byte);
+    }
+
+    #[inline]
+    fn extend_after_key(&mut self, bytes: &[u8]) {
+        Self::extend_after_key(self, bytes);
     }
 
     #[inline(always)]
@@ -556,8 +610,18 @@ impl<S: Sink + ?Sized> Sink for &mut S {
     }
 
     #[inline]
+    fn extend_separated_closed(&mut self, sep: u8, bytes: &[u8], close: u8) {
+        (**self).extend_separated_closed(sep, bytes, close);
+    }
+
+    #[inline]
     fn push_after_key(&mut self, byte: u8) {
         (**self).push_after_key(byte);
+    }
+
+    #[inline]
+    fn extend_after_key(&mut self, bytes: &[u8]) {
+        (**self).extend_after_key(bytes);
     }
 
     #[inline]
@@ -596,6 +660,11 @@ struct Writer<W: Sink = VecSink, const PRETTY: bool = false> {
 impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
     #[inline(always)]
     fn write_value(&mut self, value: &Value<'_>) {
+        if let Value::Object(members) = value {
+            self.out.push(b'{');
+            self.write_object_items(members);
+            return;
+        }
         match value {
             Value::Null => self.out.extend(b"null"),
             Value::Bool(true) => self.out.extend(b"true"),
@@ -614,10 +683,7 @@ impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
                 self.out.push(b'[');
                 self.write_array_items(items);
             },
-            Value::Object(members) => {
-                self.out.push(b'{');
-                self.write_object_items(members);
-            },
+            Value::Object(_) => unreachable!(),
         }
     }
 
@@ -632,53 +698,66 @@ impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
             }
             self.after_items(first, b']');
         } else {
-            let mut iter = items.iter();
-            if let Some(first) = iter.next() {
-                if let Value::F64(n) = first {
-                    self.write_f64(*n);
-                    for item in iter {
-                        if let Value::F64(n) = item {
-                            self.write_f64_separated(*n, b',');
-                        } else {
-                            self.out.push(b',');
-                            self.write_value_outlined(item);
-                        }
+            let Some((first, rest)) = items.split_first() else {
+                self.out.push(b']');
+                return;
+            };
+            if let Value::F64(n) = first {
+                self.write_f64(*n);
+                let Some((last, middle)) = rest.split_last() else {
+                    self.out.push(b']');
+                    return;
+                };
+                for item in middle {
+                    if let Value::F64(n) = item {
+                        self.write_f64_separated(*n, b',');
+                    } else {
+                        self.out.push(b',');
+                        self.write_value_outlined(item);
                     }
+                }
+                if let Value::F64(n) = last {
+                    self.write_f64_separated_closed(*n, b',', b']');
                 } else {
-                    self.write_value(first);
-                    for item in iter {
-                        if let Value::Array(sub) = item {
-                            self.out.push_separated(b',', b'[');
-                            self.write_array_items(sub);
-                        } else if let Value::Object(members) = item {
-                            self.out.push_separated(b',', b'{');
-                            self.write_object_items(members);
-                        } else {
-                            match item {
-                                Value::Null => self.out.extend_separated(b',', b"null"),
-                                Value::Bool(true) => self.out.extend_separated(b',', b"true"),
-                                Value::Bool(false) => self.out.extend_separated(b',', b"false"),
-                                Value::I64(n) => {
-                                    let mut buffer = itoa::Buffer::new();
-                                    self.out
-                                        .extend_separated(b',', buffer.format(*n).as_bytes());
-                                },
-                                Value::U64(n) => {
-                                    let mut buffer = itoa::Buffer::new();
-                                    self.out
-                                        .extend_separated(b',', buffer.format(*n).as_bytes());
-                                },
-                                Value::F64(n) => self.write_f64_separated(*n, b','),
-                                Value::Str(s) => {
-                                    self.write_escaped_separated(s.as_str(), b',');
-                                },
-                                Value::Array(_) | Value::Object(_) => unreachable!(),
-                            }
+                    self.out.push(b',');
+                    self.write_value_outlined(last);
+                    self.out.push(b']');
+                }
+            } else {
+                self.write_value(first);
+                for item in rest {
+                    if let Value::Object(members) = item {
+                        self.out.push_separated(b',', b'{');
+                        self.write_object_items(members);
+                    } else {
+                        match item {
+                            Value::Array(sub) => {
+                                self.out.push_separated(b',', b'[');
+                                self.write_array_items(sub);
+                            },
+                            Value::Null => self.out.extend_separated(b',', b"null"),
+                            Value::Bool(true) => self.out.extend_separated(b',', b"true"),
+                            Value::Bool(false) => self.out.extend_separated(b',', b"false"),
+                            Value::I64(n) => {
+                                let mut buffer = itoa::Buffer::new();
+                                self.out
+                                    .extend_separated(b',', buffer.format(*n).as_bytes());
+                            },
+                            Value::U64(n) => {
+                                let mut buffer = itoa::Buffer::new();
+                                self.out
+                                    .extend_separated(b',', buffer.format(*n).as_bytes());
+                            },
+                            Value::F64(n) => self.write_f64_separated(*n, b','),
+                            Value::Str(s) => {
+                                self.write_escaped_separated(s.as_str(), b',');
+                            },
+                            Value::Object(_) => unreachable!(),
                         }
                     }
                 }
+                self.out.push(b']');
             }
-            self.out.push(b']');
         }
     }
 
@@ -694,10 +773,15 @@ impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
     /// separator.
     #[inline(always)]
     fn write_object_value(&mut self, value: &Value<'_>) {
+        if let Value::Object(members) = value {
+            self.out.push_after_key(b'{');
+            self.write_object_items(members);
+            return;
+        }
         match value {
-            Value::Null => self.out.extend(b"null"),
-            Value::Bool(true) => self.out.extend(b"true"),
-            Value::Bool(false) => self.out.extend(b"false"),
+            Value::Null => self.out.extend_after_key(b"null"),
+            Value::Bool(true) => self.out.extend_after_key(b"true"),
+            Value::Bool(false) => self.out.extend_after_key(b"false"),
             Value::I64(n) => {
                 let mut buffer = itoa::Buffer::new();
                 self.out.extend(buffer.format(*n).as_bytes());
@@ -712,10 +796,7 @@ impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
                 self.out.push_after_key(b'[');
                 self.write_array_items(items);
             },
-            Value::Object(members) => {
-                self.out.push_after_key(b'{');
-                self.write_object_items(members);
-            },
+            Value::Object(_) => unreachable!(),
         }
     }
 
@@ -859,6 +940,19 @@ impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
                 .extend_separated(sep, buffer.format_finite(n).as_bytes());
         } else {
             self.write_nonfinite_separated(n, sep);
+        }
+    }
+
+    /// [`write_f64_separated`] with a closing bracket after the number.
+    #[inline(always)]
+    fn write_f64_separated_closed(&mut self, n: f64, sep: u8, close: u8) {
+        if n.is_finite() {
+            let mut buffer = zmij::Buffer::new();
+            self.out
+                .extend_separated_closed(sep, buffer.format_finite(n).as_bytes(), close);
+        } else {
+            self.write_nonfinite_separated(n, sep);
+            self.out.push(close);
         }
     }
 
@@ -2424,6 +2518,9 @@ pub(crate) mod serde_impls {
         where
             S: serde::Serializer,
         {
+            if let Value::Object(members) = self {
+                return serialize_object(members, serializer);
+            }
             match self {
                 Value::Null => serializer.serialize_unit(),
                 Value::Bool(b) => serializer.serialize_bool(*b),
@@ -2432,7 +2529,7 @@ pub(crate) mod serde_impls {
                 Value::F64(n) => serializer.serialize_f64(*n),
                 Value::Str(s) => serializer.serialize_str(s.as_str()),
                 Value::Array(items) => serialize_array(items, serializer),
-                Value::Object(members) => serialize_object(members, serializer),
+                Value::Object(_) => unreachable!(),
             }
         }
     }
