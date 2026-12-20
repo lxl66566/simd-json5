@@ -9,8 +9,8 @@ use std::cell::RefCell;
 
 use crate::{
     Result,
-    parser::stage1::{CLASSES, Span, class},
-    value::Value,
+    parser::stage1::Span,
+    value::{MAX_DEPTH, Value},
 };
 
 /// Cap on the stage-1 index pre-allocation, in elements (256 MiB of `u32`).
@@ -122,17 +122,7 @@ thread_local! {
     /// to the allocator cycling the freed half-megabyte block every parse),
     /// so steady-state parsing borrows one buffer instead of allocating.
     static COUNTS_POOL: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
-    /// Reusable open-container stack for [`container_counts`]; see
-    /// [`COUNTS_POOL`] for the pooling rationale.
-    #[cfg_attr(not(feature = "serde"), allow(dead_code))]
-    static OPENS_POOL: RefCell<Vec<(usize, u32)>> = const { RefCell::new(Vec::new()) };
 }
-
-/// Largest open-container stack kept between parses, in entries (64 KiB):
-/// valid documents nest no deeper than `MAX_DEPTH`, so only rejected garbage
-/// could outgrow it, and it must not pin memory.
-#[cfg_attr(not(feature = "serde"), allow(dead_code))]
-const OPENS_POOL_MAX_ELEMS: usize = 4096;
 
 /// The element-count hint table produced by [`container_counts`]. Recycles
 /// its buffer into the thread-local pool when dropped; a nested parse while
@@ -161,6 +151,25 @@ impl Drop for Counts {
     }
 }
 
+// Container actions of the byte at an index entry, in one dense table:
+// 0 skips strings, tokens, `:` and everything else.
+const ACTION_SKIP: u8 = 0;
+const ACTION_OPEN: u8 = 1;
+const ACTION_CLOSE: u8 = 2;
+const ACTION_COMMA: u8 = 3;
+static CONTAINER_ACTION: [u8; 256] = build_container_action();
+
+#[allow(clippy::cast_possible_truncation)] // b is the loop index, 0..=255
+const fn build_container_action() -> [u8; 256] {
+    let mut t = [ACTION_SKIP; 256];
+    t[b'[' as usize] = ACTION_OPEN;
+    t[b'{' as usize] = ACTION_OPEN;
+    t[b']' as usize] = ACTION_CLOSE;
+    t[b'}' as usize] = ACTION_CLOSE;
+    t[b',' as usize] = ACTION_COMMA;
+    t
+}
+
 /// Element-count hint for every container opening in `index`, by index
 /// position: the hint at `at` estimates the direct children of the container
 /// whose `[` or `{` is entry `at`; reads at any other position are
@@ -183,21 +192,35 @@ impl Drop for Counts {
 ///
 /// Scratch cost: 4 bytes per index entry plus the pass itself, which only
 /// classifies the byte at each entry — far cheaper than the parse.
+#[allow(clippy::cast_possible_truncation)] // index positions are bounded by the input length (<= u32::MAX)
 #[cfg_attr(not(feature = "serde"), allow(dead_code))]
 pub(crate) fn container_counts(bytes: &[u8], index: &[u32]) -> Counts {
     if index.len() < MIN_COUNT_ENTRIES {
         return Counts(Vec::new());
     }
     let mut counts = COUNTS_POOL.with(|p| core::mem::take(&mut *p.borrow_mut()));
-    counts.clear();
-    counts.resize(index.len(), 0);
-    // (index position of the `[` / `{`, commas seen at its nesting level).
-    // Borrowed from a pool like the counts table: hinted parses run per
-    // parse, and valid documents never stack deeper than MAX_DEPTH.
-    let mut opens = OPENS_POOL.with(|p| core::mem::take(&mut *p.borrow_mut()));
-    opens.clear();
-    opens.reserve(16);
-    for (at, &entry) in index.iter().enumerate() {
+    // Only slots of this document's openings are read, and each one is
+    // written below, so a reused buffer never needs zeroing past the new
+    // tail; a growth marks the new slots initialized.
+    if counts.len() < index.len() {
+        counts.resize(index.len(), 0);
+    } else {
+        counts.truncate(index.len());
+    }
+    // Open containers, (index position of the `[` / `{`, commas seen at its
+    // nesting level), packed into one u64. Valid documents nest no deeper
+    // than MAX_DEPTH; deeper garbage is ignored in the hints, which stage 2
+    // rejects anyway.
+    let mut storage = core::mem::MaybeUninit::<[u64; MAX_DEPTH]>::uninit();
+    let opens = storage.as_mut_ptr().cast::<u64>();
+    let mut depth = 0_usize;
+    let counts_ptr = counts.as_mut_ptr();
+    let base = index.as_ptr();
+    let mut p = base;
+    let end = base.wrapping_add(index.len());
+    while p < end {
+        // SAFETY: `p < end` stays inside the index slice.
+        let entry = unsafe { *p };
         // Stage-1 entries are always valid input positions (< bytes.len());
         // the widening cast is lossless (usize is at least 32 bits).
         let off = entry as usize;
@@ -207,40 +230,43 @@ pub(crate) fn container_counts(bytes: &[u8], index: &[u32]) -> Counts {
         // read at each entry.
         debug_assert!(off < bytes.len());
         let b = unsafe { *bytes.get_unchecked(off) };
-        // Strings, tokens and `:` never separate container children; one
-        // table test skips the common case before the structural match.
-        if CLASSES[b as usize] & class::STRUCTURAL == 0 {
+        let action = CONTAINER_ACTION[b as usize];
+        if action == ACTION_SKIP {
+            p = unsafe { p.add(1) };
             continue;
         }
-        match b {
-            b'[' | b'{' => opens.push((at, 0)),
-            b']' | b'}' => {
-                // A close with nothing open is malformed; stage 2 rejects
-                // it, the hint table just ignores it.
-                if let Some((open, commas)) = opens.pop() {
-                    counts[open] = commas.saturating_add(1);
-                }
-            },
-            // A comma outside any container is malformed; ignored too.
-            b',' => {
-                if let Some((_, commas)) = opens.last_mut() {
-                    *commas = commas.saturating_add(1);
-                }
-            },
-            _ => {},
-        }
-    }
-    // Return the open-container stack for the next hinted parse on this
-    // thread, keeping the larger buffer up to the depth cap (documents past
-    // MAX_DEPTH are rejected by the parsers anyway; deeper garbage must not
-    // pin an oversized stack).
-    if opens.capacity() <= OPENS_POOL_MAX_ELEMS {
-        OPENS_POOL.with(|p| {
-            let mut p = p.borrow_mut();
-            if p.capacity() < opens.capacity() {
-                *p = core::mem::take(&mut opens);
+        if action == ACTION_OPEN {
+            // SAFETY: `p` and `base` point into the same slice, so the
+            // difference is the in-range index position.
+            let at = unsafe { p.offset_from(base) }.cast_unsigned();
+            // SAFETY: `at < index.len() == counts.len()`.
+            unsafe { *counts_ptr.add(at) = 0 };
+            if depth < MAX_DEPTH {
+                // SAFETY: `depth < MAX_DEPTH` keeps the slot inside the
+                // array; `at <= index.len() <= u32::MAX` fits the high half.
+                unsafe { opens.add(depth).write(u64::from(at as u32) << 32) };
+                depth += 1;
             }
-        });
+        } else if depth > 0 {
+            if action == ACTION_CLOSE {
+                depth -= 1;
+                // SAFETY: the slot at `depth` was written when its opening
+                // was pushed.
+                let packed = unsafe { opens.add(depth).read() };
+                let open = (packed >> 32) as usize;
+                // SAFETY: `open < index.len() == counts.len()`.
+                unsafe { *counts_ptr.add(open) = (packed as u32) + 1 };
+            } else {
+                // ACTION_COMMA: SAFETY as above for the top slot. `commas + 1`
+                // cannot carry into the position half: the opening itself
+                // takes one entry, so at most `u32::MAX - 1` commas can
+                // precede the close.
+                let top = unsafe { opens.add(depth - 1) };
+                let packed = unsafe { top.read() };
+                unsafe { top.write(packed.wrapping_add(1)) };
+            }
+        }
+        p = unsafe { p.add(1) };
     }
     Counts(counts)
 }
@@ -298,18 +324,23 @@ mod tests {
     }
 
     /// Malformed documents must not panic and must not produce a hint that
-    /// would pre-allocate anything (0 everywhere, or a bounded over-count).
-    /// Two consecutive parses also exercise the pooled buffer's reuse.
+    /// would pre-allocate anything (0 for an unclosed opening, or a bounded
+    /// over-count). Reusing the pooled buffer must not leak a previous
+    /// document's count into the same opening slot.
     #[test]
     fn malformed_input_produces_harmless_hints() {
-        // Truncated array: the opening never closes, so its slot stays 0.
+        assert_eq!(counts("[1, 2, 3, 4, 5, 6, 7, 8]").as_slice()[0], 8);
+        // Truncated array: the opening never closes, so its slot is reset to 0
+        // even though the pooled buffer held a count for position 0 before.
         let table = counts("[1, 2, 3, 4, 5, 6, 7, 8");
         let c = table.as_slice();
         assert_eq!(c.len(), 16);
         assert_eq!(c[0], 0);
-        // Stray closers and commas with no container open are ignored.
-        let c = counts("] , ] , ] , ] , ] ]");
-        assert!(c.as_slice().iter().all(|&x| x == 0));
+        // Stray closers and commas with no container open are ignored; the
+        // later array opening still counts its one member separator.
+        let c = counts("] , ] , ] , [, ]");
+        assert_eq!(c.as_slice().len(), 9);
+        assert_eq!(c.as_slice()[6], 2);
         // An adversarial comma run only inflates the count linearly.
         let c = counts("[, , , , , , ]");
         assert_eq!(c.as_slice()[0], 7);
