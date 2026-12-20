@@ -41,6 +41,19 @@ use crate::{
     value::{MAX_DEPTH, Map, Str, Value},
 };
 
+/// Number-start bytes (`number::is_num_start`) cached in a byte table: the
+/// value dispatcher tests it for every entry.
+#[allow(clippy::cast_possible_truncation)] // b is the table index, 0..=255
+static NUM_START: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut b = 0_usize;
+    while b < 256 {
+        t[b] = matches!(b as u8, b'0'..=b'9' | b'+' | b'-' | b'.');
+        b += 1;
+    }
+    t
+};
+
 /// Deserialize `T` from a JSON5 document, borrowing string data from `s`
 /// where possible.
 ///
@@ -219,10 +232,23 @@ impl<'a, 'de> Deserializer<'a, 'de> {
 
     /// String value at the quote entry `off`: borrowed straight from the
     /// clean stage-1 span when its head matches, the full validating parse
-    /// otherwise.
-    #[inline]
+    /// otherwise. Inlined (same protocol as stage 2's spanned cursor) so
+    /// clean strings avoid the out-of-line `Result<Str>` call.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn string(&mut self, off: usize) -> Result<Str<'de>> {
-        stage2::parse_string_spanned(self.bytes, off, &mut self.spans)
+        if let Some(&Span { open, close }) = self.spans.first()
+            && open as usize == off
+        {
+            // SAFETY: `first()` returned a span from this slice, so it is non-empty.
+            self.spans = unsafe { self.spans.get_unchecked(1..) };
+            // SAFETY: the stage-1 clean-string span lies in `bytes` and
+            // ends on quote boundaries, so the content is valid UTF-8.
+            return Ok(Str::Static(unsafe {
+                core::str::from_utf8_unchecked(self.bytes.get_unchecked(off + 1..close as usize))
+            }));
+        }
+        stage2::parse_string(self.bytes, off).map(|(s, _)| s)
     }
 
     /// Entry offset the cursor stands on, or end of input for EOF errors.
@@ -499,7 +525,7 @@ impl<'a, 'de> Deserializer<'a, 'de> {
         parse: fn(&[u8], usize) -> Result<T>,
     ) -> Option<Result<T>> {
         let (b, off) = self.peek_entry()?;
-        if !number::is_num_start(b) {
+        if !NUM_START[b as usize] {
             return None;
         }
         Some(self.parse_current_num_with(off, parse))
@@ -514,7 +540,7 @@ impl<'a, 'de> Deserializer<'a, 'de> {
         match self.peek_entry() {
             Some((b'[', off)) => self.parse_array(visitor, off),
             Some((b'{', off)) => self.parse_object(visitor, off),
-            Some((b, off)) if number::is_num_start(b) => {
+            Some((b, off)) if NUM_START[b as usize] => {
                 visit_num(self.parse_current_num(off)?, visitor)
             },
             Some((b'"' | b'\'', off)) => {
@@ -1483,8 +1509,10 @@ impl<'de> Visitor<'de> for ValueVisitor {
         let mut entries =
             Map::with_capacity(cautious::<(Str<'de>, Value<'de>)>(access.size_hint()));
         // IndexMap::insert keeps the first position and the last value, the
-        // JavaScript duplicate-key semantics of stage 2.
-        while let Some((k, v)) = access.next_entry()? {
+        // JavaScript duplicate-key semantics of stage 2. Reading the key and
+        // value separately keeps the value out of a `(K, V)` result tuple.
+        while let Some(k) = access.next_key()? {
+            let v = access.next_value()?;
             entries.insert(k, v);
         }
         Ok(Value::Object(entries))
@@ -1852,6 +1880,17 @@ impl<'de> serde::Deserializer<'de> for &mut Deserializer<'_, 'de> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn num_start_table_matches_number_module() {
+        for b in 0..=u8::MAX {
+            assert_eq!(
+                NUM_START[b as usize],
+                number::is_num_start(b),
+                "byte {b:#04x}"
+            );
+        }
+    }
 
     #[test]
     fn scalars() {
