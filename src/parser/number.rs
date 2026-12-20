@@ -3,8 +3,10 @@
 //! Decimal forms follow ECMAScript 5.1: `5.`, `.5`, `1.e3`, `+1` and `007`
 //! are valid; `.e3`, `1e` and `0x` are not. Integers that fit u64 (positive)
 //! or i64 (negative) stay integer variants; anything else becomes an exactly
-//! converted f64. Float evaluation is delegated to `fast_float2`; only sign
-//! handling, grammar validation and integer accumulation are done here.
+//! converted f64. Decimal spellings with a `u64` mantissa and an exponent in
+//! [-22, 22] take an exact fast path (a single f64 scale, with the rounding
+//! interval verified when the mantissa exceeds 2^53); every other float is
+//! delegated to `fast_float2`.
 //!
 //! Hex integers wider than u128 (33 or more hex digits) accumulate in f64
 //! step by step (`f * 16.0 + digit`); the stepwise rounding may differ from
@@ -16,6 +18,8 @@
 //! past the 128-bit range) and [`parse_num_f32`] evaluates floats at f32
 //! precision in a single rounding. The DOM and `deserialize_any` paths use
 //! [`parse_num`]/[`Num`] unchanged.
+
+use core::cmp::Ordering;
 
 use crate::{Error, Result, value::Value};
 
@@ -260,7 +264,7 @@ fn parse_hex(digits: &[u8], neg: bool, offset: usize) -> Result<Num> {
 }
 
 /// 10^n for the SWAR digit batches, indexed by the batch digit count 1..=8.
-const POW10: [u64; 9] = [
+static POW10: [u64; 9] = [
     1,
     10,
     100,
@@ -317,7 +321,7 @@ fn parse_eight_digits(word: u64) -> u32 {
 }
 
 /// Unsigned decimal per ECMAScript 5.1, sign already stripped. One
-/// validating pass that also accumulates the integer digits; the frac/exp
+/// validating pass that also accumulates the significant digits; the frac/exp
 /// layout is read off the stop positions afterwards.
 fn parse_decimal(s: &[u8], neg: bool, offset: usize) -> Result<Num> {
     // Integer part: consume and accumulate in one pass. SWAR batches of
@@ -366,12 +370,69 @@ fn parse_decimal(s: &[u8], neg: bool, offset: usize) -> Result<Num> {
         had_dot = true;
         i += 1;
         let from = i;
-        // Fraction digits are only counted here: long mantissas (canada's
-        // 17-18 significant digits) can never serve the fast path below, so
-        // the significant is accumulated in a second pass only when the
-        // digit count leaves the fast path reachable.
-        while i < s.len() && s[i].is_ascii_digit() {
-            i += 1;
+        // Append the fraction digits to the significant in one pass: the
+        // value is `acc * 10^frac_digits + frac_digits`, so the combined
+        // significant is the concatenated digit run. A mantissa of at most
+        // 19 digit positions stays below 10^19 < u64::MAX, so inside that
+        // budget the batch multiply-add needs no overflow check; past the
+        // budget the digits are only counted and `overflow` sends the value
+        // to the slow path.
+        let mut budget = 19_usize.saturating_sub(int_digits);
+        let mut fast = !overflow && int_digits <= 19;
+        let mut hit_non_digit = false;
+        while i + 8 <= s.len() {
+            let word = u64::from_le_bytes(s[i..i + 8].try_into().unwrap());
+            let (v, count) = leading_digits(word);
+            if count == 0 {
+                hit_non_digit = true;
+                break;
+            }
+            if fast && count <= budget {
+                acc = acc * POW10[count] + v;
+                budget -= count;
+            } else {
+                fast = false;
+            }
+            i += count;
+            if count < 8 {
+                hit_non_digit = true;
+                break;
+            }
+        }
+        if !hit_non_digit {
+            // Fewer than eight bytes remain. When the token is long enough,
+            // read the trailing eight-byte window and shift the bytes from
+            // `i` down to lane 0; an all-digit run there yields the value
+            // and length in one SWAR step instead of a per-byte count and
+            // accumulate. A non-digit in the remainder falls through to the
+            // byte-wise tail.
+            let remaining = s.len() - i;
+            if remaining > 0 && fast && s.len() >= 8 && remaining <= budget {
+                let window = u64::from_le_bytes(s[s.len() - 8..].try_into().unwrap());
+                let (v, count) = leading_digits(window >> ((8 - remaining) * 8));
+                if count == remaining {
+                    acc = acc * POW10[remaining] + v;
+                    budget -= remaining;
+                    i = s.len();
+                }
+            }
+            if i < s.len() {
+                let start = i;
+                while i < s.len() && s[i].is_ascii_digit() {
+                    i += 1;
+                }
+                let count = i - start;
+                if fast && count <= budget {
+                    for &b in &s[start..i] {
+                        acc = acc * 10 + u64::from(b - b'0');
+                    }
+                } else {
+                    fast = false;
+                }
+            }
+        }
+        if !fast {
+            overflow = true;
         }
         frac_digits = i - from;
         // `5.` and `.5` are valid; a lone `.` (or `.e3`) is not.
@@ -413,16 +474,10 @@ fn parse_decimal(s: &[u8], neg: bool, offset: usize) -> Result<Num> {
         return Err(invalid_number(offset));
     }
     if had_dot || had_exp {
-        // Fast path: at most 16 significant digit positions (a conservative
-        // bound: leading zeros are counted, and a 17th digit always exceeds
-        // 2^53) and no accumulation overflow in the integer part. The
-        // significant is accumulated now — never for mantissas that long —
-        // and both `significant as f64` and every power of ten up to 10^22
-        // are exact in f64 (5^22 still fits the 53-bit mantissa), so the
-        // single multiply or divide is correctly rounded to the decimal
-        // value.
+        // Exact fast paths: no accumulation overflow and a decimal exponent
+        // inside the window where every power of ten up to 10^22 is exact in
+        // f64 (5^22 still fits the 53-bit mantissa).
         if !overflow
-            && int_digits.saturating_add(frac_digits) <= 16
             && let Ok(frac) = i64::try_from(frac_digits)
             // The exponent may saturate at the i64 edge; the subtraction
             // itself must not overflow (a saturated exponent is far outside
@@ -430,18 +485,18 @@ fn parse_decimal(s: &[u8], neg: bool, offset: usize) -> Result<Num> {
             && let Some(dec_exp) = exp_value.checked_sub(frac)
             && (-22..=22).contains(&dec_exp)
         {
-            // Second pass over the mantissa (the integer and fraction
-            // digits, dot skipped): at most 16 digits, so the accumulation
-            // cannot overflow.
-            let mantissa_end = int_digits + usize::from(had_dot) + frac_digits;
-            let mut significant: u64 = 0;
-            for &b in &s[..mantissa_end] {
-                if b.is_ascii_digit() {
-                    significant = significant * 10 + u64::from(b - b'0');
-                }
+            if acc <= MAX_SIGNIFICANT_FAST {
+                // `acc as f64` is exact, so the single multiply or divide
+                // rounds the exact decimal value correctly.
+                return Ok(Num::F64(signed(neg, pow10_fast(acc, dec_exp))));
             }
-            if significant <= MAX_SIGNIFICANT_FAST {
-                return Ok(Num::F64(signed(neg, pow10_fast(significant, dec_exp))));
+            // Above 2^53 the `u64 -> f64` conversion may round before the
+            // multiply or divide, so the result is verified exactly against
+            // the rounding interval of the candidate f64 and the slow path
+            // handles the rare near-midpoint cases.
+            let exp = i32::try_from(dec_exp).expect("dec_exp in [-22, 22]");
+            if let Some(q) = round_verified(acc, exp) {
+                return Ok(Num::F64(signed(neg, q)));
             }
         }
         // Fraction layout facts (leading-dot and dot position) come
@@ -484,7 +539,7 @@ const MAX_SIGNIFICANT_FAST: u64 = 1 << 53;
 
 /// Powers of ten, each exactly representable in f64 (5^22 still fits the
 /// 53-bit mantissa, 5^23 does not), indexed by the exponent 0..=22.
-const POW10_F64: [f64; 23] = [
+static POW10_F64: [f64; 23] = [
     1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
     1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
 ];
@@ -502,6 +557,163 @@ fn pow10_fast(significant: u64, exp: i64) -> f64 {
         d * POW10_F64[idx]
     } else {
         d / POW10_F64[idx]
+    }
+}
+
+/// Powers of ten 10^0..=10^22 as u128; exact in f64 for every entry.
+static POW10_U128: [u128; 23] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+    100_000_000_000,
+    1_000_000_000_000,
+    10_000_000_000_000,
+    100_000_000_000_000,
+    1_000_000_000_000_000,
+    10_000_000_000_000_000,
+    100_000_000_000_000_000,
+    1_000_000_000_000_000_000,
+    10_000_000_000_000_000_000,
+    100_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000,
+];
+
+/// Sign of `a - b * 2^shift` for unsigned `a`, `b` (with `b > 0`): once
+/// the shifted side exceeds `u128` range it is known to be the larger one.
+#[inline]
+fn cmp_shifted(a: u128, b: u128, shift: u32) -> Ordering {
+    debug_assert!(b != 0);
+    if a == 0 {
+        return Ordering::Less;
+    }
+    if shift >= 128 || 128 - b.leading_zeros() + shift > 128 {
+        Ordering::Less
+    } else {
+        a.cmp(&(b << shift))
+    }
+}
+
+/// Correctly round `significant * 10^exp` to f64 for a `significant` above
+/// 2^53 and an `exp` in [-22, 22], or `None` when the candidate cannot be
+/// certified and the caller must fall back to `fast_float2`.
+///
+/// The candidate `q` comes from one f64 multiply or divide of the rounded
+/// mantissa; the mantissa rounding makes it differ from the correctly
+/// rounded value only near a rounding boundary. The check compares the exact
+/// decimal value against `q`'s rounding interval, with ties resolved to the
+/// even significand, so an accepted `q` is the uniquely correct result.
+#[allow(clippy::cast_precision_loss)] // the rounded candidate is the point
+fn round_verified(significant: u64, exp: i32) -> Option<f64> {
+    let magnitude = exp.unsigned_abs();
+    let scale = POW10_F64[magnitude as usize];
+    let candidate = if exp >= 0 {
+        (significant as f64) * scale
+    } else {
+        (significant as f64) / scale
+    };
+    let bits = candidate.to_bits();
+    let biased_exp = ((bits >> 52) & 0x7ff) as i32;
+    // Subnormal candidates need a different ulp; leave them to the fallback.
+    if biased_exp == 0 || biased_exp == 0x7ff {
+        return None;
+    }
+    let mantissa = (1_u64 << 52) | (bits & ((1_u64 << 52) - 1));
+    // candidate = mantissa * 2^e, so the midpoints between the candidate
+    // and its neighbours are (2 * mantissa -+ 1) * 2^(e - 1).
+    let binade_exp = biased_exp - 1023 - 52;
+    let shift = 1 - binade_exp;
+    // Compare significant * 10^exp * 2^shift with 2 * mantissa -+ 1:
+    // - exp < 0: significant * 2^shift vs 10^-exp * (2 * mantissa -+ 1);
+    // - exp >= 0: significant * 10^exp * 2^shift vs 2 * mantissa -+ 1 (fallback if that product
+    //   outgrows u128).
+    let scale_u128 = POW10_U128[magnitude as usize];
+    let (lhs, unit) = if exp >= 0 {
+        (u128::from(significant).checked_mul(scale_u128)?, 1_u128)
+    } else {
+        (u128::from(significant), scale_u128)
+    };
+    // Both bounds fit u128: unit < 2^74 and 2 * mantissa + 1 < 2^54.
+    let base = unit * u128::from(2 * mantissa);
+    let lower_b = base - unit;
+    let upper_b = base + unit;
+    if shift >= 0 {
+        let sh = shift.unsigned_abs();
+        if sh >= 128 || 128 - lhs.leading_zeros() + sh > 128 {
+            // The shifted value exceeds u128::MAX >= upper_b: above the
+            // candidate's rounding interval, so only the next f64 up wins.
+            return step_toward(significant, candidate, true);
+        }
+        let scaled = lhs << sh;
+        if scaled < lower_b || scaled > upper_b {
+            return step_toward(significant, candidate, scaled > upper_b);
+        }
+        if scaled == lower_b || scaled == upper_b {
+            // An exact midpoint rounds to the even significand.
+            return if mantissa & 1 == 0 {
+                Some(candidate)
+            } else {
+                Some(step(candidate, scaled == upper_b))
+            };
+        }
+    } else {
+        let sh = shift.unsigned_abs();
+        let lower = cmp_shifted(lhs, lower_b, sh);
+        if lower == Ordering::Less {
+            return step_toward(significant, candidate, false);
+        }
+        let upper = cmp_shifted(lhs, upper_b, sh);
+        if upper == Ordering::Greater {
+            return step_toward(significant, candidate, true);
+        }
+        if lower == Ordering::Equal || upper == Ordering::Equal {
+            // An exact midpoint rounds to the even significand.
+            return if mantissa & 1 == 0 {
+                Some(candidate)
+            } else {
+                Some(step(candidate, upper == Ordering::Equal))
+            };
+        }
+    }
+    Some(candidate)
+}
+
+/// Adjacent positive normal f64 with its magnitude one step up or down.
+fn step(q: f64, up: bool) -> f64 {
+    let bits = q.to_bits();
+    f64::from_bits(if up {
+        bits + 1
+    } else {
+        bits - 1
+    })
+}
+
+/// Resolve a candidate `q` that missed its rounding interval on the `up`
+/// side or the down side. The exact value deviates from the unrounded
+/// candidate only by the mantissa rounding of `significant`, so it can only
+/// cross the midpoint on the side the rounding moved it to; in that case the
+/// adjacent f64 is the correctly rounded result. Any other mismatch falls
+/// back to the slow path.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss // saturates only near u64::MAX, where `moved_up` still holds or the check declines
+)]
+fn step_toward(significant: u64, q: f64, up: bool) -> Option<f64> {
+    let rounded = (significant as f64) as u64;
+    let moved_up = significant > rounded;
+    if moved_up == up {
+        Some(step(q, up))
+    } else {
+        None
     }
 }
 
@@ -713,6 +925,70 @@ mod tests {
                     .unwrap()
             )
         );
+    }
+
+    /// The verified path for 17-19 digit mantissas must agree bit for bit
+    /// with std's correctly rounded parse, including exact decimal midpoints
+    /// where ties round to even.
+    #[test]
+    #[allow(clippy::float_cmp)] // exactness against std parsing is the point
+    fn verified_rounding_matches_std() {
+        const SPAN: u64 = 10_000_000_000_000_000_000 - 9_007_199_254_740_993;
+        let check = |token: &str| {
+            let expect: f64 = token.parse().unwrap();
+            match parse_num(token.as_bytes(), 0).unwrap() {
+                Num::F64(got) => assert_eq!(got.to_bits(), expect.to_bits(), "{token}"),
+                other => panic!("{token} parsed as {other:?}"),
+            }
+        };
+        // Exact midpoints around 2^53 (ulp 2): one odd, one even target.
+        check("9007199254740993e0");
+        check("9007199254740995e0");
+        check("9007199254740993.5e0");
+        check("-9007199254740995e0");
+        // Deterministic sweep over the whole mantissa/exponent window.
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for exp in -22..=22 {
+            for _ in 0..200 {
+                let mantissa = 9_007_199_254_740_993 + next() % SPAN;
+                check(&format!("{mantissa}e{exp}"));
+                // A fraction spelling of the same digits, dot after the
+                // first digit.
+                let digits = mantissa.to_string();
+                let frac = format!("{}.{}e", &digits[..1], &digits[1..]);
+                let token = format!("{frac}{}", exp + i64::try_from(digits.len() - 1).unwrap());
+                check(&token);
+            }
+        }
+        // Near-boundary mantissas whose candidate rounded the wrong way:
+        // the directional step must resolve them without the fallback.
+        for (p, exp) in [
+            (1_174_241_311_239_238_353_u64, -22_i32),
+            (3_845_225_501_429_524_153, -15),
+            (5_908_600_456_004_105_749, 1),
+            (21_641_814_354_709_358, 22),
+        ] {
+            let token = format!("{p}e{exp}");
+            let expect: f64 = token.parse().unwrap();
+            let got = round_verified(p, exp).expect("certified");
+            assert_eq!(got.to_bits(), expect.to_bits(), "{token}");
+        }
+        // Values whose candidate overflows the scale product or underflows
+        // the subnormal range take the fallback and must match too.
+        for token in [
+            "9999999999999999999e22",
+            "9999999999999999999e-22",
+            "9007199254740993.000000000000001",
+            "0.0000000000000000009007199254740993",
+        ] {
+            check(token);
+        }
     }
 
     #[test]
