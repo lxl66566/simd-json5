@@ -101,6 +101,32 @@ impl de::Error for Error {
     }
 }
 
+/// A keyword literal verified as a complete token at the cursor.
+#[derive(Clone, Copy)]
+enum Literal {
+    Null,
+    Bool(bool),
+    Float(f64),
+}
+
+impl Literal {
+    fn value(self) -> Value<'static> {
+        match self {
+            Self::Null => Value::Null,
+            Self::Bool(b) => Value::Bool(b),
+            Self::Float(f) => Value::F64(f),
+        }
+    }
+
+    fn visit<'de, V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        match self {
+            Self::Null => visitor.visit_unit(),
+            Self::Bool(b) => visitor.visit_bool(b),
+            Self::Float(f) => visitor.visit_f64(f),
+        }
+    }
+}
+
 /// Where a value is being parsed from, deciding the error for misplaced
 /// structural bytes. Mirrors `check_value_position` and the `,` / `:` arms of
 /// stage 2's main loop.
@@ -188,9 +214,19 @@ impl<'a, 'de> Deserializer<'a, 'de> {
             .as_slice()
     }
 
+    /// Child-count hint for the container opening at index position `open`.
+    /// The counts table records 1 for both empty and single-element
+    /// containers; withholding that count keeps empty containers from
+    /// allocating while single-element ones grow on their first push.
+    fn size_hint(&self, open: usize) -> Option<usize> {
+        let count = *self.hint_counts().get(open)?;
+        (count > 1).then_some(count as usize)
+    }
+
     /// String value at the quote entry `off`: borrowed straight from the
     /// clean stage-1 span when its head matches, the full validating parse
     /// otherwise.
+    #[inline]
     fn string(&mut self, off: usize) -> Result<Str<'de>> {
         stage2::parse_string_spanned(self.bytes, off, &mut self.spans)
     }
@@ -207,22 +243,26 @@ impl<'a, 'de> Deserializer<'a, 'de> {
 
     /// Byte and offset of the current entry in one index lookup, or `None`
     /// when the index is exhausted (EOF).
+    #[inline]
     fn peek_entry(&self) -> Option<(u8, usize)> {
-        match self.index.get(self.pos) {
-            Some(&e) => {
-                let off = e as usize;
-                Some((self.bytes[off], off))
-            },
-            None => None,
-        }
+        let &e = self.index.get(self.pos)?;
+        // Entries are input offsets and stage 1 caps input length at
+        // u32::MAX, so the cast never truncates.
+        let off = e as usize;
+        debug_assert!(off < self.bytes.len());
+        // SAFETY: every stage-1 entry is a valid input position (<
+        // `bytes.len()`) in the same input the index was built over.
+        Some((unsafe { *self.bytes.get_unchecked(off) }, off))
     }
 
     /// Byte at the current entry, or `None` when the index is exhausted.
+    #[inline]
     fn peek_byte(&self) -> Option<u8> {
         self.peek_entry().map(|(b, _)| b)
     }
 
     /// Advance past the current entry.
+    #[inline]
     fn bump(&mut self) {
         self.pos += 1;
     }
@@ -244,6 +284,13 @@ impl<'a, 'de> Deserializer<'a, 'de> {
                 offset: self.bytes.len(),
             });
         };
+        self.parse_scalar_entry(b, off)
+    }
+
+    /// Parse a scalar whose entry `(b, off)` was already looked up, consuming
+    /// it.
+    #[inline]
+    fn parse_scalar_entry(&mut self, b: u8, off: usize) -> Result<Value<'de>> {
         match b {
             b'"' | b'\'' => {
                 let s = self.string(off)?;
@@ -252,6 +299,10 @@ impl<'a, 'de> Deserializer<'a, 'de> {
             },
             b',' | b':' | b']' | b'}' => Err(structural_error(b, off, self.ctx)),
             _ => {
+                if let Some(lit) = self.peek_literal(b, off) {
+                    self.bump();
+                    return Ok(lit.value());
+                }
                 let end = token_end(self.bytes, off);
                 let v = stage2::token_value(&self.bytes[off..end], off)?;
                 self.bump();
@@ -260,14 +311,54 @@ impl<'a, 'de> Deserializer<'a, 'de> {
         }
     }
 
+    /// Look for a keyword literal at `off` when `b` starts one and the
+    /// literal is a whole token. `None` for anything else, including longer
+    /// runs (`truex`) and malformed spellings, which keep the token scan's
+    /// exact classification and error reporting.
+    #[inline]
+    fn peek_literal(&self, b: u8, off: usize) -> Option<Literal> {
+        // Fixed-length comparisons keep LLVM from lowering the check to a
+        // generic slice compare call.
+        let (end, lit) = match b {
+            b't' if self.bytes.get(off..off + 4) == Some(&b"true"[..]) => {
+                (off + 4, Literal::Bool(true))
+            },
+            b'f' if self.bytes.get(off..off + 5) == Some(&b"false"[..]) => {
+                (off + 5, Literal::Bool(false))
+            },
+            b'n' if self.bytes.get(off..off + 4) == Some(&b"null"[..]) => (off + 4, Literal::Null),
+            b'I' if self.bytes.get(off..off + 8) == Some(&b"Infinity"[..]) => {
+                (off + 8, Literal::Float(f64::INFINITY))
+            },
+            b'N' if self.bytes.get(off..off + 3) == Some(&b"NaN"[..]) => {
+                (off + 3, Literal::Float(f64::NAN))
+            },
+            _ => return None,
+        };
+        let whole = match self.bytes.get(end) {
+            None => true,
+            Some(&next) if next >= 0x80 => {
+                let kw = &self.bytes[off..end];
+                &self.bytes[off..token_end(self.bytes, off)] == kw
+            },
+            Some(&next) => CLASSES[next as usize] & class::TOKEN == 0,
+        };
+        whole.then_some(lit)
+    }
+
     /// Parse the next value for a scalar-expecting `deserialize_*` method.
     /// Containers fail with `invalid_type` before any input is consumed;
     /// other errors match stage 2 exactly.
     fn parse_scalar_or_type_error<V: Visitor<'de>>(&mut self, visitor: &V) -> Result<Value<'de>> {
-        match self.peek_byte() {
-            Some(b'[') => Err(de::Error::invalid_type(Unexpected::Seq, visitor)),
-            Some(b'{') => Err(de::Error::invalid_type(Unexpected::Map, visitor)),
-            _ => self.parse_scalar(),
+        let Some((b, off)) = self.peek_entry() else {
+            return Err(Error::UnexpectedEof {
+                offset: self.bytes.len(),
+            });
+        };
+        match b {
+            b'[' => Err(de::Error::invalid_type(Unexpected::Seq, visitor)),
+            b'{' => Err(de::Error::invalid_type(Unexpected::Map, visitor)),
+            _ => self.parse_scalar_entry(b, off),
         }
     }
 
@@ -339,14 +430,7 @@ impl<'a, 'de> Deserializer<'a, 'de> {
         let Some((b'n', off)) = self.peek_entry() else {
             return false;
         };
-        if self.bytes.get(off..off + 4) != Some(b"null") {
-            return false;
-        }
-        match self.bytes.get(off + 4) {
-            None => true,
-            Some(&b) if b >= 0x80 => &self.bytes[off..token_end(self.bytes, off)] == b"null",
-            Some(&b) => CLASSES[b as usize] & class::TOKEN == 0,
-        }
+        matches!(self.peek_literal(b'n', off), Some(Literal::Null))
     }
 
     /// Parse a number for an integer-expecting method, hinting by variant
@@ -414,6 +498,23 @@ impl<'a, 'de> Deserializer<'a, 'de> {
             Some((b, off)) if number::is_num_start(b) => {
                 visit_num(self.parse_current_num(off)?, visitor)
             },
+            Some((b'"' | b'\'', off)) => {
+                let s = self.string(off)?;
+                self.bump();
+                match s {
+                    Str::Static(s) => visitor.visit_borrowed_str(s),
+                    Str::Dynamic(s) => visitor.visit_string(s),
+                }
+            },
+            Some((b @ (b't' | b'f' | b'n' | b'I' | b'N'), off)) => {
+                if let Some(lit) = self.peek_literal(b, off) {
+                    self.bump();
+                    lit.visit(visitor)
+                } else {
+                    let v = self.parse_scalar()?;
+                    visit_scalar(v, visitor)
+                }
+            },
             _ => {
                 let v = self.parse_scalar()?;
                 visit_scalar(v, visitor)
@@ -423,6 +524,7 @@ impl<'a, 'de> Deserializer<'a, 'de> {
 
     /// Consume a container opening entry and enter it, guarding the depth
     /// exactly like stage 2 (the limit applies to the enclosing count).
+    #[inline]
     fn open_container(&mut self, off: usize) -> Result<()> {
         if self.depth >= MAX_DEPTH {
             return Err(Error::DepthLimitExceeded {
@@ -497,6 +599,7 @@ impl<'a, 'de> Deserializer<'a, 'de> {
     /// Advance past one array slot boundary. `Ok(false)` means the cursor
     /// stands on the `]` (not consumed); `Ok(true)` means an element follows
     /// at the cursor with its leading `,` already consumed.
+    #[inline]
     fn seq_step(&mut self, started: bool) -> Result<bool> {
         match self.peek_entry() {
             Some((b']', _)) => Ok(false),
@@ -523,6 +626,7 @@ impl<'a, 'de> Deserializer<'a, 'de> {
 
     /// Advance past one object member boundary. `Ok(false)` means the cursor
     /// stands on the `}` (not consumed); `Ok(true)` means a key follows.
+    #[inline]
     fn map_step(&mut self, started: bool) -> Result<bool> {
         match self.peek_entry() {
             Some((b'}', _)) => Ok(false),
@@ -548,6 +652,7 @@ impl<'a, 'de> Deserializer<'a, 'de> {
     /// Parse an object key (quoted string or unquoted identifier), consuming
     /// its entry. Everything else a key position may contain is rejected the
     /// way stage 2 rejects it.
+    #[inline]
     fn next_key(&mut self) -> Result<Str<'de>> {
         let Some((b, off)) = self.peek_entry() else {
             return Err(Error::UnexpectedEof {
@@ -582,6 +687,7 @@ impl<'a, 'de> Deserializer<'a, 'de> {
 
     /// Consume the `:` after a key; any other entry reports stage 2's
     /// `expected ':'` state error.
+    #[inline]
     fn expect_colon(&mut self) -> Result<()> {
         match self.peek_entry() {
             Some((b':', _)) => {
@@ -598,6 +704,7 @@ impl<'a, 'de> Deserializer<'a, 'de> {
     /// Validate and skip the rest of an array a visitor stopped consuming or
     /// `skip_value` skipped, then consume the closing `]`. A fully drained
     /// array still leaves the `]` at the cursor for this method.
+    #[inline]
     fn finish_seq(&mut self, started: bool) -> Result<()> {
         let mut started = started;
         loop {
@@ -612,6 +719,7 @@ impl<'a, 'de> Deserializer<'a, 'de> {
 
     /// Validate and skip the rest of an object a visitor stopped consuming or
     /// `skip_value` skipped, then consume the closing `}`.
+    #[inline]
     fn finish_map(&mut self, started: bool) -> Result<()> {
         let mut started = started;
         loop {
@@ -762,9 +870,10 @@ impl<'de> de::SeqAccess<'de> for SeqAccess<'_, '_, 'de> {
         // The element count recorded when this array opened. Visitors read
         // it before the first element (serde's Vec visitor calls it once);
         // afterwards it stays a safe upper bound (trailing comma). `None`
-        // when the table was skipped for a tiny document; an unclosed
-        // container keeps a recorded 0 and yields a zero-valued hint.
-        self.de.hint_counts().get(self.open).map(|&c| c as usize)
+        // when the table was skipped for a tiny document, and for a recorded
+        // 1 (empty or single-element container), so empty containers do not
+        // preallocate.
+        self.de.size_hint(self.open)
     }
 }
 
@@ -803,7 +912,7 @@ impl<'de> de::MapAccess<'de> for MapAccess<'_, '_, 'de> {
 
     fn size_hint(&self) -> Option<usize> {
         // Like the seq case; duplicate keys can only over-estimate.
-        self.de.hint_counts().get(self.open).map(|&c| c as usize)
+        self.de.size_hint(self.open)
     }
 }
 
@@ -2046,6 +2155,55 @@ mod tests {
         assert_eq!(from_str::<Vec<Option<u8>>>("[null,null]").unwrap(), vec![
             None, None
         ]);
+    }
+
+    /// Keyword literals are accepted and rejected exactly like the stage-2
+    /// token scan, including boundary bytes that extend a longer token and
+    /// high-bit terminators that are not Unicode whitespace.
+    #[test]
+    fn literal_fast_path_matches_stage2() {
+        let valid = [
+            "true",
+            "false",
+            "null",
+            "Infinity",
+            "NaN",
+            "-Infinity",
+            "+NaN",
+            "true\u{00a0}",
+            "false\u{2028}",
+            "null\u{3000}",
+            "[true, false, null, Infinity, NaN]",
+            "{ a: true, b: false, c: null, d: Infinity, e: NaN }",
+        ];
+        for d in valid {
+            assert_eq!(
+                format!("{:?}", from_str::<Value>(d).unwrap()),
+                format!("{:?}", crate::from_str(d).unwrap()),
+                "doc {d:?}"
+            );
+        }
+        let invalid = [
+            "tru",
+            "truex",
+            "true1",
+            "falsey",
+            "nullx",
+            "null\u{00a0}x",
+            "Inf",
+            "Infinityx",
+            "Infinity1",
+            "Na",
+            "NaNx",
+            "NaN1",
+        ];
+        for d in invalid {
+            assert_eq!(
+                from_str::<Value>(d).unwrap_err(),
+                crate::from_str(d).unwrap_err(),
+                "doc {d:?}"
+            );
+        }
     }
 
     #[test]
