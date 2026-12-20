@@ -461,7 +461,9 @@ impl<'a, 'de> Deserializer<'a, 'de> {
         parse: fn(&[u8], usize) -> Result<T>,
     ) -> Result<T> {
         let end = token_end(self.bytes, off);
-        let n = parse(&self.bytes[off..end], off)?;
+        // SAFETY: `token_end` starts at `off` (< `bytes.len()`) and returns
+        // an end in `off..=bytes.len()`.
+        let n = parse(unsafe { self.bytes.get_unchecked(off..end) }, off)?;
         self.bump();
         Ok(n)
     }
@@ -571,6 +573,10 @@ impl<'a, 'de> Deserializer<'a, 'de> {
     /// Parse an object through `visit_map`. Members past an early visitor
     /// stop are validated and skipped by `finish_map`. `off` is the `{`
     /// entry's offset, already looked up by the dispatcher.
+    ///
+    /// Out of line so the scalar `parse_value` dispatch stays small enough to
+    /// inline into the recursive value entry.
+    #[inline(never)]
     fn parse_object<V: Visitor<'de>>(&mut self, visitor: V, off: usize) -> Result<V::Value> {
         let open = self.pos;
         self.open_container(off)?;
@@ -624,54 +630,63 @@ impl<'a, 'de> Deserializer<'a, 'de> {
         }
     }
 
-    /// Advance past one object member boundary. `Ok(false)` means the cursor
-    /// stands on the `}` (not consumed); `Ok(true)` means a key follows.
-    #[inline]
-    fn map_step(&mut self, started: bool) -> Result<bool> {
-        match self.peek_entry() {
-            Some((b'}', _)) => Ok(false),
-            Some((b',', _)) if started => {
-                self.bump();
-                // One optional trailing comma directly before `}`.
-                Ok(self.peek_byte() != Some(b'}'))
-            },
-            // `:` and `]` keep stage 2's byte-specific errors after a member.
-            Some((b @ (b':' | b']'), off)) if started => Err(Error::UnexpectedChar {
-                byte: b,
-                offset: off,
-            }),
-            Some((_, off)) if started => Err(syntax("expected ',' or '}'", off)),
-            // Before the first member these are rejected by `next_key`.
-            Some(_) => Ok(true),
-            None => Err(Error::UnexpectedEof {
-                offset: self.bytes.len(),
-            }),
-        }
-    }
-
-    /// Parse an object key (quoted string or unquoted identifier), consuming
-    /// its entry. Everything else a key position may contain is rejected the
-    /// way stage 2 rejects it.
-    #[inline]
-    fn next_key(&mut self) -> Result<Str<'de>> {
-        let Some((b, off)) = self.peek_entry() else {
+    /// Advance to the next object member and parse its key in one entry
+    /// lookup. `Ok(None)` means the cursor stands on the `}` (not consumed);
+    /// `Ok(Some(key))` means the key was parsed and consumed.
+    ///
+    /// Fused from a separator step plus a key parse: both need the same
+    /// entry byte, and splitting them loaded it twice for every member.
+    /// Inlining is load-bearing: every object member calls this.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn next_key_step(&mut self, started: bool) -> Result<Option<Str<'de>>> {
+        let Some((mut b, mut off)) = self.peek_entry() else {
             return Err(Error::UnexpectedEof {
                 offset: self.bytes.len(),
             });
         };
-        match b {
+        if b == b'}' {
+            return Ok(None);
+        }
+        if started {
+            if b == b',' {
+                self.bump();
+                let Some((next_b, next_off)) = self.peek_entry() else {
+                    return Err(Error::UnexpectedEof {
+                        offset: self.bytes.len(),
+                    });
+                };
+                // One optional trailing comma directly before `}`.
+                if next_b == b'}' {
+                    return Ok(None);
+                }
+                b = next_b;
+                off = next_off;
+            } else if matches!(b, b':' | b']') {
+                // `:` and `]` keep stage 2's byte-specific errors after a member.
+                return Err(Error::UnexpectedChar {
+                    byte: b,
+                    offset: off,
+                });
+            } else {
+                return Err(syntax("expected ',' or '}'", off));
+            }
+        }
+        let key = match b {
             b'"' | b'\'' => {
                 let s = self.string(off)?;
                 self.bump();
-                Ok(s)
+                s
             },
-            b',' | b':' | b']' => Err(Error::UnexpectedChar {
-                byte: b,
-                offset: off,
-            }),
+            b',' | b':' | b']' => {
+                return Err(Error::UnexpectedChar {
+                    byte: b,
+                    offset: off,
+                });
+            },
             // Containers where a key belongs report the key error, matching
             // stage 2's `check_value_position`.
-            b'[' | b'{' => Err(syntax("expected identifier or string key", off)),
+            b'[' | b'{' => return Err(syntax("expected identifier or string key", off)),
             _ => {
                 let end = token_end(self.bytes, off);
                 // Unquoted number keys are invalid.
@@ -680,9 +695,10 @@ impl<'a, 'de> Deserializer<'a, 'de> {
                 }
                 let key = stage2::parse_identifier(self.bytes, off, end)?;
                 self.bump();
-                Ok(key)
+                key
             },
-        }
+        };
+        Ok(Some(key))
     }
 
     /// Consume the `:` after a key; any other entry reports stage 2's
@@ -723,12 +739,11 @@ impl<'a, 'de> Deserializer<'a, 'de> {
     fn finish_map(&mut self, started: bool) -> Result<()> {
         let mut started = started;
         loop {
-            if !self.map_step(started)? {
+            if self.next_key_step(started)?.is_none() {
                 self.bump();
                 return Ok(());
             }
             started = true;
-            self.next_key()?;
             self.expect_colon()?;
             self.skip_value(Ctx::MemberValue)?;
         }
@@ -893,11 +908,10 @@ impl<'de> de::MapAccess<'de> for MapAccess<'_, '_, 'de> {
         K: DeserializeSeed<'de>,
     {
         let started = self.de.started;
-        if !self.de.map_step(started)? {
+        let Some(key) = self.de.next_key_step(started)? else {
             return Ok(None);
-        }
+        };
         self.de.started = true;
-        let key = self.de.next_key()?;
         seed.deserialize(MapKeyDeserializer { key }).map(Some)
     }
 
@@ -1240,10 +1254,9 @@ impl<'b, 'a, 'de> de::EnumAccess<'de> for EnumMapAccess<'b, 'a, 'de> {
     {
         // An empty object in enum position is a type-level error (stage 2
         // happily parses `{}`).
-        if !self.de.map_step(false)? {
+        let Some(key) = self.de.next_key_step(false)? else {
             return Err(de::Error::custom("expected value"));
-        }
-        let key = self.de.next_key()?;
+        };
         let value = seed.deserialize(MapKeyDeserializer { key })?;
         Ok((value, EnumVariantAccess { de: self.de }))
     }
@@ -1257,8 +1270,8 @@ struct EnumVariantAccess<'b, 'a, 'de> {
 
 impl EnumVariantAccess<'_, '_, '_> {
     /// Consume the closing `}`, accepting the same single optional trailing
-    /// comma as `map_step`; anything else means the enum object carried more
-    /// than one member.
+    /// comma as `next_key_step`; anything else means the enum object carried
+    /// more than one member.
     fn finish(self) -> Result<()> {
         match self.de.peek_byte() {
             Some(b'}') => {
