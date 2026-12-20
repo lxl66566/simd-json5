@@ -472,41 +472,41 @@ fn skip_string_simd<S: Simd>(simd: S, bytes: &[u8], open: usize) -> Result<(usiz
     let len = bytes.len();
     let width = <S::u8s as SimdBase<S>>::LEN;
     let mut i = open + 1;
-    let mut ends_odd = false;
+    // Carry bit (0 or 1) when the previous chunk ended in an odd backslash
+    // run, which escapes byte 0 of the next chunk.
+    let mut ends_odd = 0_u64;
     let mut clean = true;
     while i + width <= len {
-        let (bs, quotes, lf, cr) = quad_mask_vec(
-            simd,
-            load_native(simd, bytes, i),
-            b'\\',
-            quote,
-            b'\n',
-            b'\r',
-        );
+        let v = load_native(simd, bytes, i);
+        let splat = |b: u8| <S::u8s as SimdBase<S>>::splat(simd, b);
+        let bs = v.simd_eq(splat(b'\\')).to_bitmask();
+        let quotes = v.simd_eq(splat(quote)).to_bitmask();
+        // Line terminators only matter combined with backslashes as span
+        // dirt, so combine them in the vector domain and convert one mask.
+        let lines = (v.simd_eq(splat(b'\n')) | v.simd_eq(splat(b'\r'))).to_bitmask();
         // Any backslash or line terminator before the closer disqualifies
         // the span; bytes past the closer belong to following content.
-        let dirt = bs | lf | cr;
+        let dirt = bs | lines;
         // A quote closes the string only when not escaped. With no
         // backslashes in the chunk the parity chain degenerates: the only
         // escape shadow is the carry-in on byte 0, and the carry always ends
         // here (matches odd_backslash_ends on a zero mask), so the ~10-op
         // chain is skipped for the common backslash-free chunk.
         let closers = if bs == 0 {
-            let carried = u64::from(ends_odd);
-            ends_odd = false;
+            let carried = ends_odd;
+            ends_odd = 0;
             quotes & !carried
         } else {
             let prev = ends_odd;
-            let mut ignored = prev;
             // Escape bits below `width` are exact for a width-sized mask in
             // the low bits; only the carry out is recomputed from the
             // trailing run.
-            let escaped = odd_backslash_ends(bs, &mut ignored);
+            let escaped = odd_backslash_ends(bs, prev != 0);
             let trailing = (((!bs) << (64 - width)).leading_zeros() as usize).min(width);
             ends_odd = if trailing == width {
                 prev
             } else {
-                trailing & 1 == 1
+                u64::from(trailing & 1 == 1)
             };
             quotes & !escaped
         };
@@ -519,7 +519,7 @@ fn skip_string_simd<S: Simd>(simd: S, bytes: &[u8], open: usize) -> Result<(usiz
         i += width;
     }
     // Scalar tail, carrying the pending escape parity and cleanliness.
-    skip_string_tail(bytes, open, i, ends_odd, clean)
+    skip_string_tail(bytes, open, i, ends_odd != 0, clean)
 }
 
 /// Vectorized comment skip mirroring [`skip_comment`].
@@ -631,12 +631,12 @@ fn skip_block_simd<S: Simd>(simd: S, bytes: &[u8], slash: usize) -> Result<usize
 /// Bit i of the returned mask is set when byte i directly follows an
 /// odd-length run of backslashes, i.e. when byte i is escaped. Ported from
 /// simdjson's `find_odd_backslash_sequences` (carry chains seeded at run
-/// starts with the parity of their position); `ends_odd` carries the pending
-/// parity into the next 64-byte block.
-fn odd_backslash_ends(bs_bits: u64, ends_odd: &mut bool) -> u64 {
+/// starts with the parity of their position); `ends_odd` is the pending
+/// parity from the previous chunk.
+fn odd_backslash_ends(bs_bits: u64, ends_odd: bool) -> u64 {
     const EVEN_BITS: u64 = 0x5555_5555_5555_5555;
     const ODD_BITS: u64 = !EVEN_BITS;
-    let prev = u64::from(*ends_odd);
+    let prev = u64::from(ends_odd);
     let start_edges = bs_bits & !(bs_bits << 1);
     // An odd-length run ending the previous block flips which parity of run
     // start continues the chain at bit 0.
@@ -644,9 +644,8 @@ fn odd_backslash_ends(bs_bits: u64, ends_odd: &mut bool) -> u64 {
     let even_starts = start_edges & even_start_mask;
     let odd_starts = start_edges & !even_start_mask;
     let even_carries = bs_bits.wrapping_add(even_starts);
-    let (odd_carries, ends_odd_now) = bs_bits.overflowing_add(odd_starts);
+    let (odd_carries, _) = bs_bits.overflowing_add(odd_starts);
     let odd_carries = odd_carries | prev;
-    *ends_odd = ends_odd_now;
     let even_carry_ends = even_carries & !bs_bits;
     let odd_carry_ends = odd_carries & !bs_bits;
     (even_carry_ends & ODD_BITS) | (odd_carry_ends & EVEN_BITS)
@@ -666,9 +665,10 @@ fn scan_simd<S: Simd>(
     debug_assert!(u32::try_from(bytes.len()).is_ok());
     let len = bytes.len();
     let mut pos = 0usize;
-    // True when the previous byte outside strings/comments was a token byte,
-    // so the byte at `pos` continues a token run instead of starting one.
-    let mut in_token = false;
+    // Carry bit (0 or 1) when the previous byte outside strings/comments was
+    // a token byte, so the byte at `pos` continues a token run instead of
+    // starting one.
+    let mut in_token = 0_u64;
     let classifier = classifier(simd);
     'blocks: while pos + 64 <= len {
         let (ws, tok, special) = classify_with(classifier, bytes, pos);
@@ -678,7 +678,7 @@ fn scan_simd<S: Simd>(
         // tok bit whose predecessor is not a token byte; adjacency in the
         // mask already encodes whitespace gaps, and a run continuing from the
         // previous block suppresses bit 0.
-        let mut emit = special | (tok & !(tok << 1) & !u64::from(in_token));
+        let mut emit = special | (tok & !(tok << 1) & !in_token);
         // Decision bytes are everything else that is not whitespace:
         // quotes, comments, high-bit sequences and illegal ASCII.
         let not_rare = !(special | tok);
@@ -707,7 +707,7 @@ fn scan_simd<S: Simd>(
                     index.set_len(out);
                 }
             }
-            in_token = tok >> 63 & 1 == 1;
+            in_token = tok >> 63;
             pos = block_end;
             continue;
         }
@@ -758,7 +758,7 @@ fn scan_simd<S: Simd>(
                 // block tail carries a token state iff its last byte is
                 // a token byte (a whitespace tail leaves tok bit 63
                 // clear, which is the same answer).
-                in_token = tok >> 63 & 1 == 1;
+                in_token = tok >> 63;
                 break;
             }
             let p = pos + cut; // in bounds: p < block_end <= len
@@ -774,7 +774,7 @@ fn scan_simd<S: Simd>(
                         index.as_mut_ptr().add(out).write(p as u32);
                         index.set_len(out + 1);
                     }
-                    in_token = false;
+                    in_token = 0;
                     let (jump, clean) = skip_string_simd(simd, bytes, p)?;
                     if clean {
                         spans.push(Span {
@@ -785,7 +785,7 @@ fn scan_simd<S: Simd>(
                     jump
                 },
                 b'/' => {
-                    in_token = false;
+                    in_token = 0;
                     skip_comment_simd(simd, bytes, p)?
                 },
                 0x09..=0x0d | b' ' => {
@@ -794,7 +794,7 @@ fn scan_simd<S: Simd>(
                     // whitespace so a bug surfaces as a differential
                     // mismatch, not a panic.
                     debug_assert!(false, "whitespace byte inside the attention mask");
-                    in_token = false;
+                    in_token = 0;
                     p + 1
                 },
                 b if b >= 0x80 => {
@@ -808,21 +808,21 @@ fn scan_simd<S: Simd>(
                     if below != 0 {
                         let hb = 63 - below.leading_zeros() as usize;
                         cursor = pos + hb + 1;
-                        in_token = hb + 1 == cut && tok >> hb & 1 == 1;
+                        in_token = u64::from(hb + 1 == cut && tok >> hb & 1 == 1);
                     }
                     if p > cursor {
-                        in_token = false;
+                        in_token = 0;
                     }
                     match decode_seq(bytes, p) {
                         None => return Err(Error::InvalidUtf8 { offset: p }),
                         Some((cp, seq_len)) => {
                             if is_unicode_whitespace(cp) {
-                                in_token = false;
+                                in_token = 0;
                             } else {
-                                if !in_token {
+                                if in_token == 0 {
                                     index.push(p as u32);
                                 }
-                                in_token = true;
+                                in_token = 1;
                             }
                             p + seq_len
                         },
@@ -844,7 +844,7 @@ fn scan_simd<S: Simd>(
             attn &= keep;
             emit &= keep;
             cursor = jump;
-            if b >= 0x80 && in_token {
+            if b >= 0x80 && in_token != 0 {
                 // A high-bit identifier sequence continues a token run,
                 // but the precomputed starts bit at the resume position
                 // only saw its non-token predecessor: suppress it. A
@@ -862,12 +862,12 @@ fn scan_simd<S: Simd>(
         // (`continue 'blocks` skips this on purpose: a skip that landed past
         // the boundary already carries the class of its last consumed byte.)
         if ws >> 63 & 1 != 0 {
-            in_token = false;
+            in_token = 0;
         }
         pos = block_end;
     }
     // Finish the partial trailing block scalar, carrying the token-run state.
-    scan_scalar(bytes, pos, in_token, index, spans)
+    scan_scalar(bytes, pos, in_token != 0, index, spans)
 }
 
 #[cfg(test)]
