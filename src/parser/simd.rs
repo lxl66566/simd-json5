@@ -715,6 +715,10 @@ fn scan_simd<S: Simd>(
         // between `cursor` and the next decision byte is whitespace and
         // breaks a token run (mirrors the scalar `p > cursor` rule).
         let mut cursor = pos;
+        // One reserve covers every entry emitted in this block: each
+        // attention byte emits at most one entry, so the block adds at most
+        // 64 entries and the burst writes below never reallocate.
+        index.reserve(64);
         while attn != 0 {
             let rare = attn & not_rare;
             let cut = if rare == 0 {
@@ -732,21 +736,22 @@ fn scan_simd<S: Simd>(
             };
             let mut fast = emit & low;
             emit &= !low;
-            while fast != 0 {
-                let lowest = fast & fast.wrapping_neg();
-                index.push((pos + lowest.trailing_zeros() as usize) as u32);
-                fast ^= lowest;
-            }
-            let below = attn & low; // attention bytes consumed above
-            attn &= !low;
-            if below != 0 {
-                // The tail of the consumed region carries into the
-                // decision byte only when directly adjacent, and only as
-                // a token byte (a structural tail or a trailing
-                // whitespace gap both end the run).
-                let hb = 63 - below.leading_zeros() as usize;
-                cursor = pos + hb + 1;
-                in_token = hb + 1 == cut && tok >> hb & 1 == 1;
+            if fast != 0 {
+                let mut out = index.len();
+                // SAFETY: the block-level `reserve(64)` leaves room for every
+                // set bit in `fast` (each maps to a distinct byte of this
+                // block, and the block adds at most 64 entries in total).
+                unsafe {
+                    let ptr = index.as_mut_ptr();
+                    while fast != 0 {
+                        let lowest = fast & fast.wrapping_neg();
+                        ptr.add(out)
+                            .write((pos + lowest.trailing_zeros() as usize) as u32);
+                        out += 1;
+                        fast ^= lowest;
+                    }
+                    index.set_len(out);
+                }
             }
             if rare == 0 {
                 // What remains is pushes and token continuations; the
@@ -757,13 +762,18 @@ fn scan_simd<S: Simd>(
                 break;
             }
             let p = pos + cut; // in bounds: p < block_end <= len
-            if p > cursor {
-                in_token = false;
-            }
             let b = bytes[p];
             let jump = match b {
                 b'"' | b'\'' => {
-                    index.push(p as u32);
+                    // The block reserve covers this opener too: each byte
+                    // emits at most one index entry.
+                    let out = index.len();
+                    // SAFETY: the block-level `reserve(64)` leaves room for
+                    // every entry this block can emit.
+                    unsafe {
+                        index.as_mut_ptr().add(out).write(p as u32);
+                        index.set_len(out + 1);
+                    }
                     in_token = false;
                     let (jump, clean) = skip_string_simd(simd, bytes, p)?;
                     if clean {
@@ -787,19 +797,36 @@ fn scan_simd<S: Simd>(
                     in_token = false;
                     p + 1
                 },
-                b if b >= 0x80 => match decode_seq(bytes, p) {
-                    None => return Err(Error::InvalidUtf8 { offset: p }),
-                    Some((cp, seq_len)) => {
-                        if is_unicode_whitespace(cp) {
-                            in_token = false;
-                        } else {
-                            if !in_token {
-                                index.push(p as u32);
+                b if b >= 0x80 => {
+                    // The tail of the consumed region carries into the
+                    // decision byte only when directly adjacent, and only as
+                    // a token byte (a structural tail or a trailing
+                    // whitespace gap both end the run). Only high-bit
+                    // sequences need this carry; quotes and comments reset
+                    // the token state themselves.
+                    let below = attn & low; // attention bytes consumed above
+                    if below != 0 {
+                        let hb = 63 - below.leading_zeros() as usize;
+                        cursor = pos + hb + 1;
+                        in_token = hb + 1 == cut && tok >> hb & 1 == 1;
+                    }
+                    if p > cursor {
+                        in_token = false;
+                    }
+                    match decode_seq(bytes, p) {
+                        None => return Err(Error::InvalidUtf8 { offset: p }),
+                        Some((cp, seq_len)) => {
+                            if is_unicode_whitespace(cp) {
+                                in_token = false;
+                            } else {
+                                if !in_token {
+                                    index.push(p as u32);
+                                }
+                                in_token = true;
                             }
-                            in_token = true;
-                        }
-                        p + seq_len
-                    },
+                            p + seq_len
+                        },
+                    }
                 },
                 // ASCII reaching the decision walk is never a token or
                 // structural byte: it is illegal.
