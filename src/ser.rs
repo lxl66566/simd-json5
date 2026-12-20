@@ -411,7 +411,7 @@ impl VecSink {
             let w = if len - prefix < 32 {
                 escape_short_suffix(start, bytes, prefix)
             } else {
-                escape_tail(start, bytes, prefix)
+                escape_tail(start, bytes, prefix, self.clean)
             };
             *w = b'"';
             self.ptr = w.add(1);
@@ -1335,12 +1335,12 @@ unsafe fn try_copy_clean(dst: *mut u8, bytes: &[u8], simd_clean: CleanFn) -> usi
         let len = bytes.len();
         *dst = b'"';
         let out = dst.add(1);
-        let clean = if len >= SIMD_CLEAN_MIN {
-            simd_clean(out, bytes)
-        } else if len < 8 {
+        let clean = if len < 8 {
             copy_clean_short(out, bytes)
-        } else {
+        } else if len < SIMD_CLEAN_MIN {
             copy_clean_mid(out, bytes)
+        } else {
+            simd_clean(out, bytes)
         };
         if clean == CLEAN_STRING {
             *out.add(len) = b'"';
@@ -1623,81 +1623,40 @@ const ESCAPE_DIRECT_MAX: usize = 512;
 /// Escape `bytes[from..]` to `w`, returning the advanced pointer. `bytes[..from]`
 /// is assumed already written raw directly before `w`.
 ///
+/// Runs of clean bytes are copied with `clean` and every flagged byte is
+/// escaped with the table writer; the short tail below one SIMD chunk is
+/// escaped byte-wise.
+///
 /// # Safety
 ///
 /// `w` must point into a region with room for at most `(bytes.len() - from) * 6 + 8`
 /// more bytes, and `w - from` must be a valid raw region endpoint.
 #[inline]
-unsafe fn escape_tail(mut w: *mut u8, bytes: &[u8], from: usize) -> *mut u8 {
+unsafe fn escape_tail(mut w: *mut u8, bytes: &[u8], from: usize, clean: CleanFn) -> *mut u8 {
     let len = bytes.len();
-    let src = bytes.as_ptr();
     let mut i = from;
-    let mut run = from;
     // SAFETY: every read stays inside `bytes`, and each write stays inside
-    // the caller's worst-case expansion bound.
+    // the caller's worst-case expansion bound; the clean kernel writes only
+    // within the suffix it is handed.
     unsafe {
-        while i + 8 <= len {
-            let word = u64::from_le_bytes(*(src.add(i).cast::<[u8; 8]>()));
-            let mut flagged = dangerous_mask(word);
-            if flagged == 0 {
-                i += 8;
-                continue;
+        if len - i >= SIMD_CLEAN_MIN {
+            // The scan stopped at a flagged byte; emit it before handing the
+            // rest to the clean kernel so its first chunk is not rescanned.
+            w = escape_byte(w, bytes[i]);
+            i += 1;
+        }
+        while len - i >= SIMD_CLEAN_MIN {
+            let n = clean(w, &bytes[i..]);
+            if n == CLEAN_STRING {
+                return w.add(len - i);
             }
-            // Visit only the flagged bytes; false positives from the SWAR
-            // borrow merely pass a clean byte through `escape_byte`.
-            while flagged != 0 {
-                let pos = i + ((flagged.trailing_zeros() as usize) >> 3);
-                if run < pos {
-                    w = put(w, &bytes[run..pos]);
-                }
-                w = escape_byte(w, bytes[pos]);
-                run = pos + 1;
-                flagged &= flagged - 1;
-            }
-            i += 8;
+            w = w.add(n);
+            i += n;
+            w = escape_byte(w, bytes[i]);
+            i += 1;
         }
         if i < len {
-            if len >= 8 {
-                // Overlapping final word: the bytes before `i` were already
-                // checked, so their flag bits are masked out.
-                let start = len - 8;
-                let word = u64::from_le_bytes(*(src.add(start).cast::<[u8; 8]>()));
-                let flagged = dangerous_mask(word) & (!0u64 << ((i - start) * 8));
-                if flagged == 0 {
-                    w = put(w, &bytes[run..]);
-                } else {
-                    let mut flagged = flagged;
-                    while flagged != 0 {
-                        let pos = start + ((flagged.trailing_zeros() as usize) >> 3);
-                        if run < pos {
-                            w = put(w, &bytes[run..pos]);
-                        }
-                        w = escape_byte(w, bytes[pos]);
-                        run = pos + 1;
-                        flagged &= flagged - 1;
-                    }
-                    if run < len {
-                        w = put(w, &bytes[run..]);
-                    }
-                }
-            } else {
-                // Shorter than one word: pad with spaces and classify
-                // byte-wise when the tail needs escaping.
-                let mut chunk = [b' '; 8];
-                copy_bytes(chunk.as_mut_ptr(), &bytes[i..]);
-                if dangerous_mask(u64::from_le_bytes(chunk)) == 0 {
-                    w = put(w, &bytes[run..]);
-                } else {
-                    if run < i {
-                        w = put(w, &bytes[run..i]);
-                    }
-                    for &b in &bytes[i..] {
-                        w = escape_byte(w, b);
-                    }
-                }
-            }
-        } else if run < i {
-            w = put(w, &bytes[run..i]);
+            w = escape_short_suffix(w, bytes, i);
         }
         w
     }
@@ -1860,20 +1819,6 @@ unsafe fn copy_bytes_up_to_24(dst: *mut u8, src: &[u8]) {
             dst.add(8).cast::<u64>().write_unaligned(head1);
             dst.add(n - 8).cast::<u64>().write_unaligned(tail);
         }
-    }
-}
-
-/// Copy `bytes` to `w` and return the advanced pointer.
-///
-/// # Safety
-///
-/// `w` must point into a region with room for `bytes.len()` more bytes.
-#[inline]
-unsafe fn put(w: *mut u8, bytes: &[u8]) -> *mut u8 {
-    // SAFETY: the caller guarantees room for `bytes.len()` more bytes.
-    unsafe {
-        copy_bytes(w, bytes);
-        w.add(bytes.len())
     }
 }
 
@@ -3460,7 +3405,14 @@ mod tests {
                 out.reserve((bytes.len() - from) * 6 + 8);
                 // SAFETY: the reserve covers the worst-case expansion, and the
                 // pointer is taken after the reserve.
-                let w = unsafe { escape_tail(out.as_mut_ptr().add(out.len()), bytes, from) };
+                let w = unsafe {
+                    escape_tail(
+                        out.as_mut_ptr().add(out.len()),
+                        bytes,
+                        from,
+                        super::copy_clean_swar,
+                    )
+                };
                 // SAFETY: `escape_tail` initialized bytes up to `w`.
                 unsafe { out.set_len(w.addr() - out.as_ptr().addr()) };
                 out.push(b'"');
