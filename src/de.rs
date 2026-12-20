@@ -184,11 +184,6 @@ struct Deserializer<'a, 'de> {
     pos: usize,
     depth: usize,
     ctx: Ctx,
-    /// Whether the innermost open container has consumed at least one
-    /// element/member. Kept in the deserializer because `visit_seq` /
-    /// `visit_map` consume their access object; saved and restored around
-    /// nested containers.
-    started: bool,
 }
 
 impl<'a, 'de> Deserializer<'a, 'de> {
@@ -201,7 +196,6 @@ impl<'a, 'de> Deserializer<'a, 'de> {
             pos: 0,
             depth: 0,
             ctx: Ctx::Top,
-            started: false,
         }
     }
 
@@ -267,6 +261,29 @@ impl<'a, 'de> Deserializer<'a, 'de> {
         self.pos += 1;
     }
 
+    /// End of the bare token at `off`, the current index entry. When the next
+    /// index entry directly follows the token, its offset is the token end:
+    /// stage 1 emits every structural byte, quote and token start, so only
+    /// separators can lie between the token end and the next entry, and a
+    /// separator never ends in a TOKEN byte. Falling back to [`token_end`]
+    /// covers separators, end of input and non-ASCII tokens.
+    #[inline]
+    fn current_token_end(&self, off: usize) -> usize {
+        if let Some(&next) = self.index.get(self.pos + 1) {
+            let next_off = next as usize;
+            debug_assert!(next_off > off && next_off <= self.bytes.len());
+            // SAFETY: `next_off` comes from the stage 1 index over `bytes`,
+            // so `next_off <= bytes.len()`, and entries are strictly
+            // ascending, so `next_off > off >= 0` makes `next_off - 1` a
+            // valid index.
+            let prev = unsafe { *self.bytes.get_unchecked(next_off - 1) };
+            if CLASSES[prev as usize] & class::TOKEN != 0 {
+                return next_off;
+            }
+        }
+        token_end(self.bytes, off)
+    }
+
     /// Reject trailing input after a complete root value.
     fn end(&mut self) -> Result<()> {
         match self.index.get(self.pos) {
@@ -303,7 +320,7 @@ impl<'a, 'de> Deserializer<'a, 'de> {
                     self.bump();
                     return Ok(lit.value());
                 }
-                let end = token_end(self.bytes, off);
+                let end = self.current_token_end(off);
                 let v = stage2::token_value(&self.bytes[off..end], off)?;
                 self.bump();
                 Ok(v)
@@ -460,9 +477,9 @@ impl<'a, 'de> Deserializer<'a, 'de> {
         off: usize,
         parse: fn(&[u8], usize) -> Result<T>,
     ) -> Result<T> {
-        let end = token_end(self.bytes, off);
-        // SAFETY: `token_end` starts at `off` (< `bytes.len()`) and returns
-        // an end in `off..=bytes.len()`.
+        let end = self.current_token_end(off);
+        // SAFETY: the token end starts at `off` and stays in
+        // `off..=bytes.len()`.
         let n = parse(unsafe { self.bytes.get_unchecked(off..end) }, off)?;
         self.bump();
         Ok(n)
@@ -547,17 +564,20 @@ impl<'a, 'de> Deserializer<'a, 'de> {
         // before `open_container` advances past it.
         let open = self.pos;
         self.open_container(off)?;
-        let saved = self.started;
-        self.started = false;
+        let mut state = AccessState::default();
         let result = visitor.visit_seq(SeqAccess {
             de: &mut *self,
             open,
+            state: &mut state,
         });
-        let started = self.started;
-        self.started = saved;
         match result {
             Ok(v) => {
-                let fin = self.finish_seq(started);
+                let fin = if state.done {
+                    self.bump();
+                    Ok(())
+                } else {
+                    self.finish_seq(state.started)
+                };
                 self.depth -= 1;
                 fin?;
                 Ok(v)
@@ -580,17 +600,20 @@ impl<'a, 'de> Deserializer<'a, 'de> {
     fn parse_object<V: Visitor<'de>>(&mut self, visitor: V, off: usize) -> Result<V::Value> {
         let open = self.pos;
         self.open_container(off)?;
-        let saved = self.started;
-        self.started = false;
+        let mut state = AccessState::default();
         let result = visitor.visit_map(MapAccess {
             de: &mut *self,
             open,
+            state: &mut state,
         });
-        let started = self.started;
-        self.started = saved;
         match result {
             Ok(v) => {
-                let fin = self.finish_map(started);
+                let fin = if state.done {
+                    self.bump();
+                    Ok(())
+                } else {
+                    self.finish_map(state.started)
+                };
                 self.depth -= 1;
                 fin?;
                 Ok(v)
@@ -688,7 +711,7 @@ impl<'a, 'de> Deserializer<'a, 'de> {
             // stage 2's `check_value_position`.
             b'[' | b'{' => return Err(syntax("expected identifier or string key", off)),
             _ => {
-                let end = token_end(self.bytes, off);
+                let end = self.current_token_end(off);
                 // Unquoted number keys are invalid.
                 if matches!(b, b'+' | b'-' | b'.' | b'0'..=b'9') {
                     return Err(syntax("expected identifier or string key", off));
@@ -779,7 +802,7 @@ impl<'a, 'de> Deserializer<'a, 'de> {
             },
             b',' | b':' | b']' | b'}' => Err(structural_error(b, off, ctx)),
             _ => {
-                let end = token_end(self.bytes, off);
+                let end = self.current_token_end(off);
                 stage2::token_value(&self.bytes[off..end], off)?;
                 self.bump();
                 Ok(())
@@ -857,12 +880,27 @@ fn cautious<E>(hint: Option<usize>) -> usize {
     hint.unwrap_or(0).min(max)
 }
 
+/// Per-container progress shared between the access struct and
+/// [`Deserializer::parse_array`] / [`Deserializer::parse_object`].
+#[derive(Default)]
+struct AccessState {
+    /// Whether the container has consumed at least one element or member; read
+    /// after the visitor returns so skipped elements keep the exact comma
+    /// rules.
+    started: bool,
+    /// Whether the visitor observed the closing bracket or brace through the
+    /// access struct. The closer is still at the cursor; the container parser
+    /// consumes it without re-running the separator step.
+    done: bool,
+}
+
 /// Array element feed for `visit_seq`; elements are parsed on demand through
 /// the shared comma lookahead in [`Deserializer::seq_step`].
 struct SeqAccess<'b, 'a, 'de> {
     de: &'b mut Deserializer<'a, 'de>,
     /// Index position of this array's `[` entry; keys `de.counts`.
     open: usize,
+    state: &'b mut AccessState,
 }
 
 impl<'de> de::SeqAccess<'de> for SeqAccess<'_, '_, 'de> {
@@ -872,11 +910,11 @@ impl<'de> de::SeqAccess<'de> for SeqAccess<'_, '_, 'de> {
     where
         T: DeserializeSeed<'de>,
     {
-        let started = self.de.started;
-        if !self.de.seq_step(started)? {
+        if !self.de.seq_step(self.state.started)? {
+            self.state.done = true;
             return Ok(None);
         }
-        self.de.started = true;
+        self.state.started = true;
         self.de.ctx = Ctx::Element;
         seed.deserialize(&mut *self.de).map(Some)
     }
@@ -898,6 +936,7 @@ struct MapAccess<'b, 'a, 'de> {
     de: &'b mut Deserializer<'a, 'de>,
     /// Index position of this object's `{` entry; keys `de.counts`.
     open: usize,
+    state: &'b mut AccessState,
 }
 
 impl<'de> de::MapAccess<'de> for MapAccess<'_, '_, 'de> {
@@ -907,11 +946,11 @@ impl<'de> de::MapAccess<'de> for MapAccess<'_, '_, 'de> {
     where
         K: DeserializeSeed<'de>,
     {
-        let started = self.de.started;
-        let Some(key) = self.de.next_key_step(started)? else {
+        let Some(key) = self.de.next_key_step(self.state.started)? else {
+            self.state.done = true;
             return Ok(None);
         };
-        self.de.started = true;
+        self.state.started = true;
         seed.deserialize(MapKeyDeserializer { key }).map(Some)
     }
 
@@ -2216,6 +2255,33 @@ mod tests {
                 crate::from_str(d).unwrap_err(),
                 "doc {d:?}"
             );
+        }
+    }
+
+    /// Bare tokens use the next index entry as their end when nothing
+    /// separates them; whitespace, comments, Unicode whitespace and
+    /// non-ASCII token tails fall back to the token scan. Every form must
+    /// match the stage-2 DOM path.
+    #[test]
+    fn token_end_adjacency_matches_stage2() {
+        for doc in [
+            "42",
+            "true",
+            " [1,2,3] ",
+            "{a:1,b:2,c:null}",
+            "[1 , 2 ]",
+            "[1/* c */,2// line\n,3]",
+            "{a:1/* c */,b:'x'}",
+            "{\"a\":1\u{a0},b:2}",
+            "[1\u{2028},2]",
+            "{a\\u0062c:1,é:2}",
+            "[true,false,null,Infinity,NaN]",
+            "{\"a\":[1x]}",
+            "{\"a\":[true1]}",
+        ] {
+            let typed = from_str::<Value>(doc).map(|v| format!("{v:?}"));
+            let dom = crate::from_str(doc).map(|v| format!("{v:?}"));
+            assert_eq!(typed, dom, "doc {doc:?}");
         }
     }
 
