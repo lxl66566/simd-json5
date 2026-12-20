@@ -124,9 +124,32 @@ fn pair_mask_native<S: Simd>(simd: S, bytes: &[u8], i: usize, first: u8, second:
     (acc_first, acc_second)
 }
 
+/// Quadruple of equality masks over one native-width vector. Callers
+/// guarantee the vector holds readable bytes.
+#[inline(always)]
+fn quad_mask_vec<S: Simd>(
+    simd: S,
+    v: S::u8s,
+    first: u8,
+    second: u8,
+    third: u8,
+    fourth: u8,
+) -> (u64, u64, u64, u64) {
+    let needle_first = <S::u8s as SimdBase<S>>::splat(simd, first);
+    let needle_second = <S::u8s as SimdBase<S>>::splat(simd, second);
+    let needle_third = <S::u8s as SimdBase<S>>::splat(simd, third);
+    let needle_fourth = <S::u8s as SimdBase<S>>::splat(simd, fourth);
+    (
+        v.simd_eq(needle_first).to_bitmask(),
+        v.simd_eq(needle_second).to_bitmask(),
+        v.simd_eq(needle_third).to_bitmask(),
+        v.simd_eq(needle_fourth).to_bitmask(),
+    )
+}
+
 /// Quadruple of equality masks over the 64 bytes at `i`: like
 /// [`pair_mask_native`] with four needles — one load per native block feeds
-/// all four compares (the string skip wants quote, backslash, LF and CR
+/// all four compares (the line-comment skip wants LF, CR, `e2` and `80`
 /// together). Callers guarantee 64 readable bytes at `i`.
 #[inline(always)]
 fn quad_mask_native<S: Simd>(
@@ -139,10 +162,6 @@ fn quad_mask_native<S: Simd>(
     fourth: u8,
 ) -> (u64, u64, u64, u64) {
     let width = <S::u8s as SimdBase<S>>::LEN;
-    let needle_first = <S::u8s as SimdBase<S>>::splat(simd, first);
-    let needle_second = <S::u8s as SimdBase<S>>::splat(simd, second);
-    let needle_third = <S::u8s as SimdBase<S>>::splat(simd, third);
-    let needle_fourth = <S::u8s as SimdBase<S>>::splat(simd, fourth);
     let mut acc_first = 0_u64;
     let mut acc_second = 0_u64;
     let mut acc_third = 0_u64;
@@ -150,10 +169,12 @@ fn quad_mask_native<S: Simd>(
     let mut k = 0;
     while k < 64 {
         let v = load_native(simd, bytes, i + k);
-        acc_first |= v.simd_eq(needle_first).to_bitmask() << k;
-        acc_second |= v.simd_eq(needle_second).to_bitmask() << k;
-        acc_third |= v.simd_eq(needle_third).to_bitmask() << k;
-        acc_fourth |= v.simd_eq(needle_fourth).to_bitmask() << k;
+        let (first_m, second_m, third_m, fourth_m) =
+            quad_mask_vec(simd, v, first, second, third, fourth);
+        acc_first |= first_m << k;
+        acc_second |= second_m << k;
+        acc_third |= third_m << k;
+        acc_fourth |= fourth_m << k;
         k += width;
     }
     (acc_first, acc_second, acc_third, acc_fourth)
@@ -345,7 +366,7 @@ fn classify_avx2(simd: Avx2, bytes: &[u8], i: usize) -> (u64, u64, u64) {
             & simd.swizzle_dyn_within_blocks_u8x32(hi_lut, b >> 4);
         let ws_lane = b.simd_eq(simd.swizzle_dyn_within_blocks_u8x32(ws_lut, lo));
         let tok_lane = (cls & 0x1f).simd_ne(zero);
-        let special_lane = ((cls >> 5) & 0x07).simd_ne(zero);
+        let special_lane = (cls & 0xe0).simd_ne(zero);
         let shift = 32 * lane;
         ws |= ws_lane.to_bitmask() << shift;
         tok |= tok_lane.to_bitmask() << shift;
@@ -370,7 +391,7 @@ fn classify_avx512(simd: Avx512, bytes: &[u8], i: usize) -> (u64, u64, u64) {
     let cls = simd.swizzle_dyn_u8x64(lo_lut, lo) & simd.swizzle_dyn_u8x64(hi_lut, b >> 4);
     let ws = b.simd_eq(simd.swizzle_dyn_u8x64(ws_lut, lo));
     let tok = (cls & 0x1f).simd_ne(zero);
-    let special = ((cls >> 5) & 0x07).simd_ne(zero);
+    let special = (cls & 0xe0).simd_ne(zero);
     (ws.to_bitmask(), tok.to_bitmask(), special.to_bitmask())
 }
 
@@ -424,7 +445,7 @@ fn classify_tables<S: Simd>(simd: S, blocks: [u8x16<S>; 4]) -> (u64, u64, u64) {
             & simd.swizzle_dyn_within_blocks_u8x16(hi_lut, b >> 4);
         let ws_lane = b.simd_eq(simd.swizzle_dyn_within_blocks_u8x16(ws_lut, lo));
         let tok_lane = (cls & 0x1f).simd_ne(zero);
-        let special_lane = ((cls >> 5) & 0x07).simd_ne(zero);
+        let special_lane = (cls & 0xe0).simd_ne(zero);
         let shift = 16 * lane;
         ws |= ws_lane.to_bitmask() << shift;
         tok |= tok_lane.to_bitmask() << shift;
@@ -439,29 +460,55 @@ fn classify_tables<S: Simd>(simd: S, blocks: [u8x16<S>; 4]) -> (u64, u64, u64) {
 /// stage-1 span contract; escape parity is *not* applied to the LF/CR
 /// test — a line continuation's backslash disqualifies on its own, so the
 /// conservative answer is exact for clean strings by construction).
+///
+/// Scans one native-width chunk per step. Most strings close within the
+/// first chunk, so a short string never pays for the rest of a wider block;
+/// the escape carry out of a chunk is the parity of its trailing backslash
+/// run, and `width` is always even (`16`, `32` or `64`), so a run spanning
+/// the whole chunk keeps the incoming parity.
 #[inline(always)]
 fn skip_string_simd<S: Simd>(simd: S, bytes: &[u8], open: usize) -> Result<(usize, bool)> {
     let quote = bytes[open];
     let len = bytes.len();
+    let width = <S::u8s as SimdBase<S>>::LEN;
     let mut i = open + 1;
     let mut ends_odd = false;
     let mut clean = true;
-    while i + 64 <= len {
-        let (bs, quotes, lf, cr) = quad_mask_native(simd, bytes, i, b'\\', quote, b'\n', b'\r');
+    while i + width <= len {
+        let (bs, quotes, lf, cr) = quad_mask_vec(
+            simd,
+            load_native(simd, bytes, i),
+            b'\\',
+            quote,
+            b'\n',
+            b'\r',
+        );
         // Any backslash or line terminator before the closer disqualifies
         // the span; bytes past the closer belong to following content.
         let dirt = bs | lf | cr;
         // A quote closes the string only when not escaped. With no
-        // backslashes in the block the parity chain degenerates: the only
+        // backslashes in the chunk the parity chain degenerates: the only
         // escape shadow is the carry-in on byte 0, and the carry always ends
         // here (matches odd_backslash_ends on a zero mask), so the ~10-op
-        // chain is skipped for the common backslash-free block.
+        // chain is skipped for the common backslash-free chunk.
         let closers = if bs == 0 {
             let carried = u64::from(ends_odd);
             ends_odd = false;
             quotes & !carried
         } else {
-            quotes & !odd_backslash_ends(bs, &mut ends_odd)
+            let prev = ends_odd;
+            let mut ignored = prev;
+            // Escape bits below `width` are exact for a width-sized mask in
+            // the low bits; only the carry out is recomputed from the
+            // trailing run.
+            let escaped = odd_backslash_ends(bs, &mut ignored);
+            let trailing = (((!bs) << (64 - width)).leading_zeros() as usize).min(width);
+            ends_odd = if trailing == width {
+                prev
+            } else {
+                trailing & 1 == 1
+            };
+            quotes & !escaped
         };
         if closers != 0 {
             let t = closers.trailing_zeros() as usize;
@@ -469,7 +516,7 @@ fn skip_string_simd<S: Simd>(simd: S, bytes: &[u8], open: usize) -> Result<(usiz
             return Ok((i + t + 1, clean));
         }
         clean &= dirt == 0;
-        i += 64;
+        i += width;
     }
     // Scalar tail, carrying the pending escape parity and cleanliness.
     skip_string_tail(bytes, open, i, ends_odd, clean)
@@ -625,142 +672,166 @@ fn scan_simd<S: Simd>(
     let classifier = classifier(simd);
     'blocks: while pos + 64 <= len {
         let (ws, tok, special) = classify_with(classifier, bytes, pos);
-        let mut attn = !ws; // attention bits: every non-whitespace byte
         let block_end = pos + 64;
-        if attn != 0 {
-            // Push bits: structural bytes and token-run starts. A start is a
-            // tok bit whose predecessor is not a token byte; adjacency in the
-            // mask already encodes whitespace gaps, and a run continuing from
-            // the previous block suppresses bit 0.
-            let mut emit = special | (tok & !(tok << 1) & !u64::from(in_token));
-            // Decision bytes are everything else that is not whitespace:
-            // quotes, comments, high-bit sequences and illegal ASCII.
-            // `cursor` is one past the last consumed attention byte; a gap
-            // between `cursor` and the next decision byte is whitespace and
-            // breaks a token run (mirrors the scalar `p > cursor` rule).
-            let mut cursor = pos;
-            // `special` and `tok` hold for the whole block; fold their union
-            // once instead of re-deriving it every iteration.
-            let not_rare = !(special | tok);
-            while attn != 0 {
-                let rare = attn & not_rare;
-                let cut = if rare == 0 {
-                    64
-                } else {
-                    rare.trailing_zeros() as usize
-                };
-                // Bulk-push every structural and token start before the next
-                // decision byte: a tight tzcnt loop with no byte loads and no
-                // per-byte dispatch.
-                let low = if cut == 0 {
-                    0
-                } else {
-                    u64::MAX >> (64 - cut)
-                };
-                let mut fast = emit & low;
-                while fast != 0 {
-                    let lowest = fast & fast.wrapping_neg();
-                    index.push((pos + lowest.trailing_zeros() as usize) as u32);
-                    fast ^= lowest;
-                }
-                emit &= !low;
-                let below = attn & low; // attention bytes consumed above
-                attn &= !low;
-                if below != 0 {
-                    // The tail of the consumed region carries into the
-                    // decision byte only when directly adjacent, and only as
-                    // a token byte (a structural tail or a trailing
-                    // whitespace gap both end the run).
-                    let hb = 63 - below.leading_zeros() as usize;
-                    cursor = pos + hb + 1;
-                    in_token = hb + 1 == cut && tok >> hb & 1 == 1;
-                }
-                if rare == 0 {
-                    // What remains is pushes and token continuations; the
-                    // block tail carries a token state iff its last byte is
-                    // a token byte (a whitespace tail leaves tok bit 63
-                    // clear, which is the same answer).
-                    in_token = tok >> 63 & 1 == 1;
-                    break;
-                }
-                let p = pos + cut; // in bounds: p < block_end <= len
-                if p > cursor {
-                    in_token = false;
-                }
-                let b = bytes[p];
-                let jump = match b {
-                    b'"' | b'\'' => {
-                        index.push(p as u32);
-                        in_token = false;
-                        let (jump, clean) = skip_string_simd(simd, bytes, p)?;
-                        if clean {
-                            spans.push(Span {
-                                open: p as u32,
-                                close: (jump - 1) as u32,
-                            });
-                        }
-                        jump
-                    },
-                    b'/' => {
-                        in_token = false;
-                        skip_comment_simd(simd, bytes, p)?
-                    },
-                    0x09..=0x0d | b' ' => {
-                        // Only reachable if the vector whitespace mask
-                        // disagreed with the scalar predicate. Handle it as
-                        // whitespace so a bug surfaces as a differential
-                        // mismatch, not a panic.
-                        debug_assert!(false, "whitespace byte inside the attention mask");
-                        in_token = false;
-                        p + 1
-                    },
-                    b if b >= 0x80 => match decode_seq(bytes, p) {
-                        None => return Err(Error::InvalidUtf8 { offset: p }),
-                        Some((cp, seq_len)) => {
-                            if is_unicode_whitespace(cp) {
-                                in_token = false;
-                            } else {
-                                if !in_token {
-                                    index.push(p as u32);
-                                }
-                                in_token = true;
-                            }
-                            p + seq_len
-                        },
-                    },
-                    // ASCII reaching the decision walk is never a token or
-                    // structural byte: it is illegal.
-                    b => return Err(Error::UnexpectedChar { byte: b, offset: p }),
-                };
-                if jump >= block_end {
-                    // A string, comment or multi-byte sequence consumed past
-                    // the block end: resume scanning at `jump` (loads are
-                    // unaligned).
-                    pos = jump;
-                    continue 'blocks;
-                }
-                // Consume this byte (and anything the arm swallowed with it).
-                let keep = !((1_u64 << (jump - pos)) - 1);
-                attn &= keep;
-                emit &= keep;
-                cursor = jump;
-                if b >= 0x80 && in_token {
-                    // A high-bit identifier sequence continues a token run,
-                    // but the precomputed starts bit at the resume position
-                    // only saw its non-token predecessor: suppress it. A
-                    // structural byte there must still be emitted.
-                    let bit = 1_u64 << (jump - pos);
-                    if special & bit == 0 {
-                        emit &= !bit;
+        let mut attn = !ws; // attention bits: every non-whitespace byte
+        // Push bits: structural bytes and token-run starts. A start is a
+        // tok bit whose predecessor is not a token byte; adjacency in the
+        // mask already encodes whitespace gaps, and a run continuing from the
+        // previous block suppresses bit 0.
+        let mut emit = special | (tok & !(tok << 1) & !u64::from(in_token));
+        // Decision bytes are everything else that is not whitespace:
+        // quotes, comments, high-bit sequences and illegal ASCII.
+        let not_rare = !(special | tok);
+        if attn & not_rare == 0 {
+            // No decision bytes in the whole block: push the batch and carry
+            // the token state from the last byte, skipping the walk below.
+            // The block tail carries a token state iff its last byte is a
+            // token byte.
+            if emit != 0 {
+                // One attention byte pushes at most one entry, so a block
+                // needs at most 64; writing through a raw pointer avoids the
+                // per-entry capacity check and length store.
+                index.reserve(64);
+                let mut out = index.len();
+                let ptr = index.as_mut_ptr();
+                let mut bits = emit;
+                // SAFETY: reserved 64 entries cover every set bit of `emit`
+                // (<= 64); `ptr` stays valid until after `set_len`.
+                unsafe {
+                    while bits != 0 {
+                        let at = pos + bits.trailing_zeros() as usize;
+                        ptr.add(out).write(at as u32);
+                        out += 1;
+                        bits &= bits - 1;
                     }
+                    index.set_len(out);
+                }
+            }
+            in_token = tok >> 63 & 1 == 1;
+            pos = block_end;
+            continue;
+        }
+        // `cursor` is one past the last consumed attention byte; a gap
+        // between `cursor` and the next decision byte is whitespace and
+        // breaks a token run (mirrors the scalar `p > cursor` rule).
+        let mut cursor = pos;
+        while attn != 0 {
+            let rare = attn & not_rare;
+            let cut = if rare == 0 {
+                64
+            } else {
+                rare.trailing_zeros() as usize
+            };
+            // Bulk-push every structural and token start before the next
+            // decision byte: a tight tzcnt loop with no byte loads and no
+            // per-byte dispatch.
+            let low = if cut == 0 {
+                0
+            } else {
+                u64::MAX >> (64 - cut)
+            };
+            let mut fast = emit & low;
+            emit &= !low;
+            while fast != 0 {
+                let lowest = fast & fast.wrapping_neg();
+                index.push((pos + lowest.trailing_zeros() as usize) as u32);
+                fast ^= lowest;
+            }
+            let below = attn & low; // attention bytes consumed above
+            attn &= !low;
+            if below != 0 {
+                // The tail of the consumed region carries into the
+                // decision byte only when directly adjacent, and only as
+                // a token byte (a structural tail or a trailing
+                // whitespace gap both end the run).
+                let hb = 63 - below.leading_zeros() as usize;
+                cursor = pos + hb + 1;
+                in_token = hb + 1 == cut && tok >> hb & 1 == 1;
+            }
+            if rare == 0 {
+                // What remains is pushes and token continuations; the
+                // block tail carries a token state iff its last byte is
+                // a token byte (a whitespace tail leaves tok bit 63
+                // clear, which is the same answer).
+                in_token = tok >> 63 & 1 == 1;
+                break;
+            }
+            let p = pos + cut; // in bounds: p < block_end <= len
+            if p > cursor {
+                in_token = false;
+            }
+            let b = bytes[p];
+            let jump = match b {
+                b'"' | b'\'' => {
+                    index.push(p as u32);
+                    in_token = false;
+                    let (jump, clean) = skip_string_simd(simd, bytes, p)?;
+                    if clean {
+                        spans.push(Span {
+                            open: p as u32,
+                            close: (jump - 1) as u32,
+                        });
+                    }
+                    jump
+                },
+                b'/' => {
+                    in_token = false;
+                    skip_comment_simd(simd, bytes, p)?
+                },
+                0x09..=0x0d | b' ' => {
+                    // Only reachable if the vector whitespace mask
+                    // disagreed with the scalar predicate. Handle it as
+                    // whitespace so a bug surfaces as a differential
+                    // mismatch, not a panic.
+                    debug_assert!(false, "whitespace byte inside the attention mask");
+                    in_token = false;
+                    p + 1
+                },
+                b if b >= 0x80 => match decode_seq(bytes, p) {
+                    None => return Err(Error::InvalidUtf8 { offset: p }),
+                    Some((cp, seq_len)) => {
+                        if is_unicode_whitespace(cp) {
+                            in_token = false;
+                        } else {
+                            if !in_token {
+                                index.push(p as u32);
+                            }
+                            in_token = true;
+                        }
+                        p + seq_len
+                    },
+                },
+                // ASCII reaching the decision walk is never a token or
+                // structural byte: it is illegal.
+                b => return Err(Error::UnexpectedChar { byte: b, offset: p }),
+            };
+            if jump >= block_end {
+                // A string, comment or multi-byte sequence consumed past
+                // the block end: resume scanning at `jump` (loads are
+                // unaligned).
+                pos = jump;
+                continue 'blocks;
+            }
+            // Consume this byte (and anything the arm swallowed with it).
+            let keep = !((1_u64 << (jump - pos)) - 1);
+            attn &= keep;
+            emit &= keep;
+            cursor = jump;
+            if b >= 0x80 && in_token {
+                // A high-bit identifier sequence continues a token run,
+                // but the precomputed starts bit at the resume position
+                // only saw its non-token predecessor: suppress it. A
+                // structural byte there must still be emitted.
+                let bit = 1_u64 << (jump - pos);
+                if special & bit == 0 {
+                    emit &= !bit;
                 }
             }
         }
         // Whitespace at the block tail means the last byte before the
         // boundary is not a token byte, so any token run broke before it.
-        // The `attn == 0` whole-whitespace block and the inner-loop exit on
-        // an exhausted attention mask skip the bit-63 recomputation above,
-        // leaving a stale carry that would swallow the next token's start.
+        // The inner-loop exit on an exhausted attention mask can leave a
+        // stale carry that would swallow the next token's start.
         // (`continue 'blocks` skips this on purpose: a skip that landed past
         // the boundary already carries the class of its last consumed byte.)
         if ws >> 63 & 1 != 0 {
