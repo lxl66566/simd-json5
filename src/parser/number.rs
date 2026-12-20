@@ -76,7 +76,7 @@ pub(crate) enum NumF32 {
 #[cfg_attr(not(feature = "serde"), allow(dead_code))]
 #[must_use]
 pub(crate) fn is_num_start(b: u8) -> bool {
-    matches!(b, b'+' | b'-' | b'.' | b'0'..=b'9')
+    b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.')
 }
 
 /// Parse a bare number token. `token` is the full maximal token run reported
@@ -104,32 +104,37 @@ pub(crate) fn parse_at(bytes: &[u8], offset: usize) -> Result<Value<'static>> {
 /// token byte makes the number invalid; a separator or the end of `s` ends
 /// it.
 fn parse_num_prefix(s: &[u8], offset: usize) -> Result<(Num, usize)> {
-    let (neg, rest_start) = match s.first() {
-        Some(&b'+') => (false, 1),
-        Some(&b'-') => (true, 1),
-        _ => (false, 0),
+    let (neg, sign_len, rest) = match s.first() {
+        Some(&b'+') => (false, 1, &s[1..]),
+        Some(&b'-') => (true, 1, &s[1..]),
+        _ => (false, 0, s),
     };
-    let rest = &s[rest_start..];
-    match rest.first() {
-        Some(&b'I') if rest.starts_with(b"Infinity") && !token_continues(rest, 8) => {
-            let n = Num::F64(if neg {
-                f64::NEG_INFINITY
-            } else {
-                f64::INFINITY
-            });
-            return Ok((n, rest_start + 8));
-        },
-        Some(&b'N') if rest.starts_with(b"NaN") && !token_continues(rest, 3) => {
-            return Ok((Num::F64(f64::NAN), rest_start + 3));
-        },
-        Some(&b'0') if matches!(rest.get(1), Some(&(b'x' | b'X'))) => {
-            let (num, used) = parse_hex(rest, 2, neg, offset)?;
-            return Ok((num, rest_start + used));
-        },
-        _ => {},
+    // Digits 1-9 can only start a decimal literal; skipping the keyword
+    // and hex tests for them keeps the common numeric path to one range
+    // check.
+    let first = rest.first();
+    if !matches!(first, Some(&(b'1'..=b'9'))) {
+        match first {
+            Some(&b'I') if rest.starts_with(b"Infinity") && !token_continues(rest, 8) => {
+                let n = Num::F64(if neg {
+                    f64::NEG_INFINITY
+                } else {
+                    f64::INFINITY
+                });
+                return Ok((n, sign_len + 8));
+            },
+            Some(&b'N') if rest.starts_with(b"NaN") && !token_continues(rest, 3) => {
+                return Ok((Num::F64(f64::NAN), sign_len + 3));
+            },
+            Some(&b'0') if matches!(rest.get(1), Some(&(b'x' | b'X'))) => {
+                let (num, used) = parse_hex(rest, 2, neg, offset)?;
+                return Ok((num, sign_len + used));
+            },
+            _ => {},
+        }
     }
     let (num, used) = parse_decimal(rest, neg, offset)?;
-    Ok((num, rest_start + used))
+    Ok((num, sign_len + used))
 }
 
 /// Whether the byte at `at` continues a bare token, matching the stop rule
@@ -340,6 +345,7 @@ static POW10: [u64; 9] = [
 /// the input slice (see `parse_decimal`), so `from_le_bytes` semantics hold
 /// on every target.
 #[inline]
+#[allow(clippy::cast_possible_truncation)] // byte extractions and the 8-digit result are bounded
 fn leading_digits(word: u64) -> (u64, usize) {
     let non_digit = (word.wrapping_add(0x4646_4646_4646_4646)
         | word.wrapping_sub(0x3030_3030_3030_3030))
@@ -351,9 +357,25 @@ fn leading_digits(word: u64) -> (u64, usize) {
     if n == 0 {
         return (0, 0);
     }
+    let digits = word.wrapping_sub(0x3030_3030_3030_3030);
+    // Short partial runs are cheaper to extract bytewise than through the
+    // left-justified SWAR chain; the lengths 1..=3 dominate the integer
+    // parts of coordinate and index-like numbers.
+    if n <= 3 {
+        let d0 = u64::from(digits as u8);
+        if n == 1 {
+            return (d0, 1);
+        }
+        let d1 = u64::from((digits >> 8) as u8);
+        if n == 2 {
+            return (d0 * 10 + d1, 2);
+        }
+        let d2 = u64::from((digits >> 16) as u8);
+        return (d0 * 100 + d1 * 10 + d2, 3);
+    }
     // Mask off the bytes past the run, left-justify the digits and combine
     // them with the same shift-and-add chain as `parse_eight_digits`.
-    let mut d = word.wrapping_sub(0x3030_3030_3030_3030);
+    let mut d = digits;
     d &= (1_u64 << (n * 8)) - 1;
     d <<= (8 - n) * 8;
     d = (d.wrapping_mul(10).wrapping_add(d >> 8)) & 0x00ff_00ff_00ff_00ff;
@@ -361,7 +383,6 @@ fn leading_digits(word: u64) -> (u64, usize) {
     d = d.wrapping_mul(10_000).wrapping_add(d >> 32);
     // In range by construction: the chain ends with the 1..=8 digit value in
     // the low 32 bits (at most 99,999,999).
-    #[allow(clippy::cast_possible_truncation)]
     (u64::from(d as u32), n)
 }
 
@@ -762,35 +783,24 @@ fn verify_scaled(
 #[allow(clippy::cast_precision_loss)] // the rounded candidate is the point
 fn round_verified_neg(significant: u64, magnitude: u32) -> Option<f64> {
     debug_assert!((1..=19).contains(&magnitude));
+    // `significant > 2^53` and `10^magnitude <= 10^19 < 2^64` bound the
+    // quotient in `[2^53 / 10^19, u64::MAX / 10]`: always a normal finite
+    // f64, so the candidate needs no subnormal or infinity check.
     let scale = POW10_F64[magnitude as usize];
     let candidate = (significant as f64) / scale;
     let bits = candidate.to_bits();
     let biased_exp = ((bits >> 52) & 0x7ff) as i32;
-    if biased_exp == 0 || biased_exp == 0x7ff {
-        return None;
-    }
     let mantissa = (1_u64 << 52) | (bits & ((1_u64 << 52) - 1));
     let shift = 1076 - biased_exp;
     let unit = u128::from(POW10_U64[magnitude as usize]);
     let base = u128::from(2 * mantissa) * unit;
     if shift >= 0 {
         let sh = shift.unsigned_abs();
-        // `significant` fits u64, so the shift stays inside u128 exactly
-        // when it does not move significant bits past bit 127.
-        if sh > 64 + significant.leading_zeros() {
-            return step_toward(significant, candidate, true);
-        }
-        let scaled = if sh < 64 {
-            let lo = significant << sh;
-            let hi = if sh == 0 {
-                0
-            } else {
-                significant >> (64 - sh)
-            };
-            (u128::from(hi) << 64) | u128::from(lo)
-        } else {
-            u128::from(significant << (sh - 64)) << 64
-        };
+        // With the same quotient bounds, a non-negative shift is at most 64
+        // (`2^53 / 10^19 > 2^-11`, so the binade exponent is at least -11),
+        // so `significant << sh` always fits u128 without a guard.
+        debug_assert!(sh <= 64);
+        let scaled = u128::from(significant) << sh;
         verify_scaled(significant, candidate, mantissa, scaled, base, unit)
     } else {
         let sh = shift.unsigned_abs();
