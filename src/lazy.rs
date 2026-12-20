@@ -530,8 +530,25 @@ fn value_range_impl<S: Simd>(
                     table.close(slot, i);
                 }
                 match stack.last_mut() {
-                    Some(Open::Array { after_element, .. }) => *after_element = true,
-                    Some(Open::Object { state, .. }) => *state = ObjState::CommaOrClose,
+                    Some(Open::Array { after_element, .. }) => {
+                        // Consume a directly following comma here: it leaves
+                        // the array expecting its next element, the same
+                        // state the comma arm would, minus a dispatch round.
+                        if bytes.get(i) == Some(&b',') {
+                            *after_element = false;
+                            i += 1;
+                        } else {
+                            *after_element = true;
+                        }
+                    },
+                    Some(Open::Object { state, .. }) => {
+                        if bytes.get(i) == Some(&b',') {
+                            *state = ObjState::KeyOrClose;
+                            i += 1;
+                        } else {
+                            *state = ObjState::CommaOrClose;
+                        }
+                    },
                     None => return Ok((start, i)),
                 }
             },
@@ -578,22 +595,36 @@ fn value_range_impl<S: Simd>(
                 let end = match stack.last_mut() {
                     Some(Open::Object { state, .. }) if *state == ObjState::KeyOrClose => {
                         let end = string_end_simd(simd, bytes, i, b)?;
-                        *state = ObjState::Colon;
-                        end
+                        if bytes.get(end) == Some(&b':') {
+                            *state = ObjState::Value;
+                            end + 1
+                        } else {
+                            *state = ObjState::Colon;
+                            end
+                        }
                     },
                     Some(Open::Array { after_element, .. }) => {
                         if *after_element {
                             return Err(syntax("expected ',' or ']'", i));
                         }
                         let end = string_end_simd(simd, bytes, i, b)?;
-                        *after_element = true;
-                        end
+                        if bytes.get(end) == Some(&b',') {
+                            end + 1
+                        } else {
+                            *after_element = true;
+                            end
+                        }
                     },
                     Some(Open::Object { state, .. }) => match *state {
                         ObjState::Value => {
                             let end = string_end_simd(simd, bytes, i, b)?;
-                            *state = ObjState::CommaOrClose;
-                            end
+                            if bytes.get(end) == Some(&b',') {
+                                *state = ObjState::KeyOrClose;
+                                end + 1
+                            } else {
+                                *state = ObjState::CommaOrClose;
+                                end
+                            }
                         },
                         ObjState::Colon => return Err(syntax("expected ':'", i)),
                         ObjState::CommaOrClose => return Err(syntax("expected ',' or '}'", i)),
@@ -610,7 +641,7 @@ fn value_range_impl<S: Simd>(
                 // A bare token: consumed as one run. Keys accept only
                 // identifier starts; every value position accepts any token
                 // run (spelling is validated by the accessors).
-                let end = if is_num_start(b) {
+                let mut end = if is_num_start(b) {
                     num_token_end_simd(simd, bytes, i)
                 } else {
                     token_end_simd(simd, bytes, i)
@@ -620,16 +651,32 @@ fn value_range_impl<S: Simd>(
                         if matches!(b, b'+' | b'-' | b'.' | b'0'..=b'9') {
                             return Err(syntax("expected identifier or string key", i));
                         }
-                        *state = ObjState::Colon;
+                        if bytes.get(end) == Some(&b':') {
+                            *state = ObjState::Value;
+                            end += 1;
+                        } else {
+                            *state = ObjState::Colon;
+                        }
                     },
                     Some(Open::Array { after_element, .. }) => {
                         if *after_element {
                             return Err(syntax("expected ',' or ']'", i));
                         }
-                        *after_element = true;
+                        if bytes.get(end) == Some(&b',') {
+                            end += 1;
+                        } else {
+                            *after_element = true;
+                        }
                     },
                     Some(Open::Object { state, .. }) => match *state {
-                        ObjState::Value => *state = ObjState::CommaOrClose,
+                        ObjState::Value => {
+                            if bytes.get(end) == Some(&b',') {
+                                *state = ObjState::KeyOrClose;
+                                end += 1;
+                            } else {
+                                *state = ObjState::CommaOrClose;
+                            }
+                        },
                         ObjState::Colon => return Err(syntax("expected ':'", i)),
                         ObjState::CommaOrClose => return Err(syntax("expected ',' or '}'", i)),
                         ObjState::KeyOrClose => unreachable!("key state matches above"),
@@ -1385,6 +1432,25 @@ mod tests {
             get_err("[1 2 !]", &[]),
             crate::from_str("[1 2]").unwrap_err()
         );
+    }
+
+    /// Directly adjacent separators in compact documents take the fused
+    /// root-walk transitions and must match the DOM and descent errors.
+    #[test]
+    fn compact_direct_separators_match_dom() {
+        let src = r#"{a:1,b:"x",c:[2,{d:3}],e:'y',f:null}"#;
+        let dom = crate::from_str(src).unwrap();
+        assert_eq!(get_ok(src, &["a"]).unwrap().raw(), "1");
+        assert_eq!(get_ok(src, &["b"]).unwrap().raw(), r#""x""#);
+        assert_eq!(get_ok(src, &["c", "1", "d"]).unwrap().raw(), "3");
+        assert_eq!(get_ok(src, &["e"]).unwrap().raw(), "'y'");
+        assert!(get_ok(src, &["f"]).unwrap().is_null());
+        assert_eq!(get_ok(src, &[]).unwrap().to_value().unwrap(), dom);
+        for bad in [r"{a:1,,}", r"{a:1 b:2}", r"{a:1]}", r#"{"a"1}"#] {
+            let dom_err = crate::from_str(bad).unwrap_err();
+            assert_eq!(get_err(bad, &[]), dom_err, "root {bad}");
+            assert_eq!(get_err(bad, &["a"]), dom_err, "descend {bad}");
+        }
     }
 
     /// Deep nesting hits the depth limit instead of overflowing the stack
