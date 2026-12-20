@@ -408,7 +408,10 @@ fn parse_identifier_bounded(bytes: &[u8], off: usize, bound: IdentEnd) -> Result
     while i < end {
         // SAFETY: `i < end <= bytes.len()`, so the read is in bounds.
         let b = unsafe { *bytes.get_unchecked(i) };
-        if b == b'\\' {
+        let flags = CLASSES[b as usize];
+        if flags & class::IDENT != 0 {
+            i += 1;
+        } else if b == b'\\' {
             // Only \u escapes are legal in identifiers.
             if bytes.get(i + 1) != Some(&b'u') {
                 return Err(Error::InvalidEscape { offset: i });
@@ -428,16 +431,12 @@ fn parse_identifier_bounded(bytes: &[u8], off: usize, bound: IdentEnd) -> Result
             last = next;
             i = next;
         } else if b < 0x80 {
-            let flags = CLASSES[b as usize];
-            if flags & class::IDENT == 0 {
-                // An in-place scan stops at the token boundary; a token slice
-                // ends by contract, so a non-identifier byte is an error.
-                if matches!(bound, IdentEnd::Token) && flags & class::TOKEN == 0 {
-                    break;
-                }
-                return Err(Error::UnexpectedChar { byte: b, offset: i });
+            // An in-place scan stops at the token boundary; a token slice
+            // ends by contract, so a non-identifier byte is an error.
+            if matches!(bound, IdentEnd::Token) && flags & class::TOKEN == 0 {
+                break;
             }
-            i += 1;
+            return Err(Error::UnexpectedChar { byte: b, offset: i });
         } else {
             let (cp, len) = decode_seq(bytes, i).ok_or(Error::InvalidUtf8 { offset: i })?;
             // Unicode whitespace cannot occur inside a token (stage 1 stops
@@ -494,23 +493,33 @@ pub(crate) fn parse_string(bytes: &[u8], open: usize) -> Result<(Str<'_>, usize)
             return Err(Error::UnterminatedString { offset: open });
         };
         u.push_raw(i, hit);
-        match bytes[hit] {
-            b if b == quote => return Ok((u.finish(hit), hit + 1)),
-            // Raw LF/CR are illegal; raw U+2028/U+2029 never trigger this
-            // scan and stay in the content.
-            b'\n' | b'\r' => {
-                return Err(Error::UnexpectedChar {
-                    byte: bytes[hit],
-                    offset: hit,
-                })
-            },
-            _ => i = process_escape(bytes, hit, &mut u)?,
+        // SAFETY: `find_interest` only returns offsets inside `bytes`.
+        let b = unsafe { *bytes.get_unchecked(hit) };
+        if b == quote {
+            return Ok((u.finish(hit), hit + 1));
         }
+        if b == b'\\' {
+            i = process_escape(bytes, hit, &mut u)?;
+            continue;
+        }
+        // Raw LF/CR are illegal; raw U+2028/U+2029 never trigger this scan
+        // and stay in the content. The other low control bytes the interest
+        // mask flags are ordinary content.
+        if b == b'\n' || b == b'\r' {
+            return Err(Error::UnexpectedChar {
+                byte: b,
+                offset: hit,
+            });
+        }
+        u.push_raw(hit, hit + 1);
+        i = hit + 1;
     }
 }
 
 /// Offset of the first byte of interest to the string scanner at or after
-/// `from`: the closing `quote`, a backslash, or a raw line terminator.
+/// `from`: the closing `quote`, a backslash, or a low control byte (`0x00..=0x0D`,
+/// which covers the raw LF/CR terminators; [`parse_string`] steps over the
+/// other control bytes as content).
 /// Single SWAR pass over little-endian words, 16 bytes (two u64) per
 /// iteration; on a hit the first half with a match is picked and located
 /// within by its first set high bit. Class-table tail for the final partial
@@ -522,37 +531,42 @@ fn find_interest(bytes: &[u8], from: usize, quote: u8) -> Option<usize> {
     const ONES: u64 = 0x0101_0101_0101_0101;
     const HIBITS: u64 = 0x8080_8080_8080_8080;
     const BS: u64 = 0x5c5c_5c5c_5c5c_5c5c;
-    const LF: u64 = 0x0a0a_0a0a_0a0a_0a0a;
-    const CR: u64 = 0x0d0d_0d0d_0d0d_0d0d;
+    /// Byte-wise subtract of `0x0E`: the high bit of each lane is set for
+    /// that lane's original byte <= 0x0D, or for a longer ASCII byte right
+    /// above a flagged one due to the borrow. A borrow only travels to more
+    /// significant lanes, so the lowest flagged byte is always a real one.
+    const CONTROL_MAX: u64 = 0x0e0e_0e0e_0e0e_0e0e;
     /// Nonzero in the high bit of every byte that is zero in `x`.
     const fn has_zero(x: u64) -> u64 {
         x.wrapping_sub(ONES) & !x & HIBITS
     }
-    /// Interest mask of one word: quote, backslash, LF or CR bytes.
+    /// Interest mask of one word: quote, backslash, or a byte <= 0x0D
+    /// (covers the LF/CR terminators; other control bytes are content and
+    /// are stepped over one at a time).
     const fn interest_mask(w: u64, q: u64) -> u64 {
-        has_zero(w ^ q) | has_zero(w ^ BS) | has_zero(w ^ LF) | has_zero(w ^ CR)
+        has_zero(w ^ q) | has_zero(w ^ BS) | (w.wrapping_sub(CONTROL_MAX) & !w & HIBITS)
     }
     let q = ONES * u64::from(quote);
     let mut i = from;
     while i + 16 <= bytes.len() {
-        // from_le_bytes pins the word order, so trailing_zeros/8 is the first
-        // matching byte regardless of the host endianness.
-        let m0 = interest_mask(u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap()), q);
+        // `from_le` pins the word order, so trailing_zeros/8 is the first
+        // matching byte regardless of the host endianness. The loop bound
+        // guarantees both 8-byte loads stay inside the slice.
+        // SAFETY: `i + 16 <= bytes.len()`.
+        let w0 = unsafe { bytes.as_ptr().add(i).cast::<u64>().read_unaligned() };
+        let m0 = interest_mask(u64::from_le(w0), q);
         if m0 != 0 {
             return Some(i + (m0.trailing_zeros() / 8) as usize);
         }
-        let m1 = interest_mask(
-            u64::from_le_bytes(bytes[i + 8..i + 16].try_into().unwrap()),
-            q,
-        );
+        // SAFETY: `i + 16 <= bytes.len()` covers the second word.
+        let w1 = unsafe { bytes.as_ptr().add(i + 8).cast::<u64>().read_unaligned() };
+        let m1 = interest_mask(u64::from_le(w1), q);
         if m1 != 0 {
             return Some(i + 8 + (m1.trailing_zeros() / 8) as usize);
         }
         i += 16;
     }
     let interest = class::BACKSLASH
-        | class::LF
-        | class::CR
         | if quote == b'"' {
             class::DQUOTE
         } else {
@@ -560,7 +574,7 @@ fn find_interest(bytes: &[u8], from: usize, quote: u8) -> Option<usize> {
         };
     bytes[i..]
         .iter()
-        .position(|&b| CLASSES[b as usize] & interest != 0)
+        .position(|&b| b <= 0x0d || CLASSES[b as usize] & interest != 0)
         .map(|k| i + k)
 }
 
@@ -571,20 +585,20 @@ fn process_escape(bytes: &[u8], esc: usize, u: &mut Unescape<'_>) -> Result<usiz
         .get(esc + 1)
         .ok_or(Error::InvalidEscape { offset: esc })?;
     match n {
-        b'b' => u.push_char(esc, '\u{8}'),
-        b'f' => u.push_char(esc, '\u{c}'),
-        b'n' => u.push_char(esc, '\n'),
-        b'r' => u.push_char(esc, '\r'),
-        b't' => u.push_char(esc, '\t'),
-        b'v' => u.push_char(esc, '\u{b}'),
-        b'\'' | b'"' | b'\\' => u.push_char(esc, n as char),
+        b'b' => u.push_ascii(esc, 0x08),
+        b'f' => u.push_ascii(esc, 0x0c),
+        b'n' => u.push_ascii(esc, b'\n'),
+        b'r' => u.push_ascii(esc, b'\r'),
+        b't' => u.push_ascii(esc, b'\t'),
+        b'v' => u.push_ascii(esc, 0x0b),
+        b'\'' | b'"' | b'\\' => u.push_ascii(esc, n),
         b'0' => {
             // \0 may not be followed by a decimal digit: \01 would be a
             // legacy octal escape, which JSON5 does not have.
             if bytes.get(esc + 2).is_some_and(u8::is_ascii_digit) {
                 return Err(Error::InvalidEscape { offset: esc });
             }
-            u.push_char(esc, '\0');
+            u.push_ascii(esc, 0);
         },
         // Decimal digits are not NonEscapeCharacters in the JSON5 grammar
         // (the production excludes EscapeCharacter, which contains
@@ -601,7 +615,12 @@ fn process_escape(bytes: &[u8], esc: usize, u: &mut Unescape<'_>) -> Result<usiz
                 v = v * 16
                     + u32::from(number::hex_val(d).ok_or(Error::InvalidEscape { offset: esc })?);
             }
-            u.push_char(esc, char::from_u32(v).expect("value below 0xD800"));
+            if v < 0x80 {
+                #[allow(clippy::cast_possible_truncation)] // `v < 0x80`
+                u.push_ascii(esc, v as u8);
+            } else {
+                u.push_char(esc, char::from_u32(v).expect("value below 0xD800"));
+            }
             return Ok(esc + 4);
         },
         b'u' => {
@@ -625,7 +644,7 @@ fn process_escape(bytes: &[u8], esc: usize, u: &mut Unescape<'_>) -> Result<usiz
             });
         },
         // Any other \c produces c.
-        _ if n < 0x80 => u.push_char(esc, n as char),
+        _ if n < 0x80 => u.push_ascii(esc, n),
         _ => {
             let (cp, len) =
                 decode_seq(bytes, esc + 1).ok_or(Error::InvalidUtf8 { offset: esc + 1 })?;
@@ -646,10 +665,21 @@ fn process_escape(bytes: &[u8], esc: usize, u: &mut Unescape<'_>) -> Result<usiz
 /// Decode a `\uXXXX` escape whose backslash is at `esc`. A high surrogate
 /// must be immediately followed by a `\uXXXX` low surrogate; the pair is
 /// combined. Returns the char and the position just past the escape.
+#[inline(always)]
+#[allow(clippy::inline_always)] // removes the per-escape call and Result frame
 fn decode_unicode_escape(bytes: &[u8], esc: usize) -> Result<(char, usize)> {
     let invalid = || Error::InvalidUnicodeEscape { offset: esc };
     let hi = hex4(bytes, esc + 2).ok_or_else(invalid)?;
-    if (0xd800..=0xdbff).contains(&hi) {
+    // Relative offset from 0xD800: values below 0x800 are surrogates
+    // (high 0x000..=0x3FF, low 0x400..=0x7FF), everything else is a BMP
+    // scalar value.
+    let surrogate = hi.wrapping_sub(0xd800);
+    if surrogate >= 0x800 {
+        // SAFETY: `hi` is outside the surrogate range, so it is a valid
+        // Unicode scalar value.
+        return Ok((unsafe { char::from_u32_unchecked(u32::from(hi)) }, esc + 6));
+    }
+    if surrogate < 0x400 {
         if bytes.get(esc + 6) != Some(&b'\\') || bytes.get(esc + 7) != Some(&b'u') {
             return Err(invalid());
         }
@@ -662,13 +692,8 @@ fn decode_unicode_escape(bytes: &[u8], esc: usize) -> Result<(char, usize)> {
             char::from_u32(c).expect("a surrogate pair decodes to a scalar value"),
             esc + 12,
         ))
-    } else if (0xdc00..=0xdfff).contains(&hi) {
-        Err(invalid())
     } else {
-        Ok((
-            char::from_u32(u32::from(hi)).expect("non-surrogate BMP code point"),
-            esc + 6,
-        ))
+        Err(invalid())
     }
 }
 
@@ -694,6 +719,7 @@ const fn build_hex_digits() -> [u8; 256] {
 static HEX_DIGITS: [u8; 256] = build_hex_digits();
 
 /// Four hex digits at `at`, as a u16.
+#[inline]
 fn hex4(bytes: &[u8], at: usize) -> Option<u16> {
     let raw: [u8; 4] = bytes.get(at..at.checked_add(4)?)?.try_into().ok()?;
     let a = HEX_DIGITS[raw[0] as usize];
@@ -724,9 +750,12 @@ pub(crate) fn str_slice(bytes: &[u8], a: usize, b: usize) -> &str {
 struct Unescape<'a> {
     bytes: &'a [u8],
     start: usize,
-    /// UTF-8 bytes of the unescaped body: raw segments come from validated
-    /// input and each escape appends one encoded scalar value.
-    out: Option<Vec<u8>>,
+    /// UTF-8 bytes of the unescaped body once [`Self::owned`] is set: raw
+    /// segments come from validated input and each escape appends one
+    /// encoded scalar value.
+    out: Vec<u8>,
+    /// Whether the body has been materialized into [`Self::out`].
+    owned: bool,
 }
 
 impl<'a> Unescape<'a> {
@@ -734,7 +763,8 @@ impl<'a> Unescape<'a> {
         Self {
             bytes,
             start,
-            out: None,
+            out: Vec::new(),
+            owned: false,
         }
     }
 
@@ -745,10 +775,10 @@ impl<'a> Unescape<'a> {
     /// scanner stops at those before any escape.
     #[inline]
     fn buf(&mut self, upto: usize) -> &mut Vec<u8> {
-        if self.out.is_none() {
+        if !self.owned {
             self.materialize(upto);
         }
-        self.out.as_mut().expect("materialized above")
+        &mut self.out
     }
 
     #[cold]
@@ -759,7 +789,8 @@ impl<'a> Unescape<'a> {
         // headroom sits just under the next small allocator chunk size.
         let mut out = Vec::with_capacity(prefix.len() * 2 + 56);
         out.extend_from_slice(prefix);
-        self.out = Some(out);
+        self.out = out;
+        self.owned = true;
     }
 
     #[inline]
@@ -787,6 +818,13 @@ impl<'a> Unescape<'a> {
         }
     }
 
+    /// Append one ASCII byte; skips the multi-byte encoding branches of
+    /// [`Self::push_char`].
+    #[inline]
+    fn push_ascii(&mut self, upto: usize, b: u8) {
+        self.buf(upto).push(b);
+    }
+
     /// Materialize the owned buffer without appending anything (used by line
     /// continuations, which contribute no character).
     fn split_at(&mut self, upto: usize) {
@@ -798,21 +836,20 @@ impl<'a> Unescape<'a> {
         // Raw segments are only consumed once unescaping has started;
         // escape-free strings keep the borrowed fast path and never touch
         // the owned buffer here.
-        if b > a && self.out.is_some() {
+        if b > a && self.owned {
             let bytes = self.bytes;
-            self.buf(a).extend_from_slice(&bytes[a..b]);
+            self.out.extend_from_slice(&bytes[a..b]);
         }
     }
 
     fn finish(self, close: usize) -> Str<'a> {
-        match self.out {
-            Some(out) => {
-                debug_assert!(core::str::from_utf8(&out).is_ok());
-                // SAFETY: raw segments are valid UTF-8 input slices and every
-                // escape appends a valid UTF-8 scalar encoding.
-                Str::Dynamic(unsafe { String::from_utf8_unchecked(out) })
-            },
-            None => Str::Static(str_slice(self.bytes, self.start, close)),
+        if self.owned {
+            debug_assert!(core::str::from_utf8(&self.out).is_ok());
+            // SAFETY: raw segments are valid UTF-8 input slices and every
+            // escape appends a valid UTF-8 scalar encoding.
+            Str::Dynamic(unsafe { String::from_utf8_unchecked(self.out) })
+        } else {
+            Str::Static(str_slice(self.bytes, self.start, close))
         }
     }
 }
@@ -938,6 +975,18 @@ mod tests {
             Some("a\u{2028}b\u{2029}")
         );
         assert!(matches!(ok("\"a\u{2028}\""), Value::Str(Str::Static(_))));
+    }
+
+    /// Raw control bytes below the line-terminator range are ordinary
+    /// string content, both on the borrowed span path and through the
+    /// escape-unpacking path the interest scan drives.
+    #[test]
+    fn raw_control_bytes_are_string_content() {
+        assert_eq!(ok("\"a\x01b\"").as_str(), Some("a\x01b"));
+        assert_eq!(ok("\"a\x01\\nb\"").as_str(), Some("a\x01\nb"));
+        assert_eq!(ok("\"a\\n\x01b\"").as_str(), Some("a\n\x01b"));
+        assert_eq!(ok("\"\x0b\\u0041\x0c\"").as_str(), Some("\x0bA\x0c"));
+        assert_eq!(ok("'\x1f\x00'").as_str(), Some("\x1f\x00"));
     }
 
     #[test]
@@ -1076,13 +1125,15 @@ mod tests {
         fn naive(bytes: &[u8], from: usize, quote: u8) -> Option<usize> {
             bytes[from..]
                 .iter()
-                .position(|&b| b == quote || b == b'\\' || b == b'\n' || b == b'\r')
+                .position(|&b| b == quote || b == b'\\' || b <= 0x0d)
                 .map(|k| from + k)
         }
         // Every needle at every alignment around the 8-byte SWAR words, for
-        // both quote kinds.
+        // both quote kinds. The low control bytes include the LF/CR
+        // terminators plus the other control content the mask also flags,
+        // and the bytes above the boundary that must not match on their own.
         for pad in 0..=40_usize {
-            for &needle in b"\"'\\\n\rx" {
+            for &needle in b"\"'\\\n\r\x00\x01\x0b\x0c\x0e\x1fx" {
                 let mut bytes = vec![b'a'; pad];
                 bytes.push(needle);
                 bytes.extend_from_slice(b"tail");
@@ -1094,6 +1145,10 @@ mod tests {
                 }
             }
         }
+        // A control byte followed by `0x0E` inside one word: the borrow the
+        // subtract generates must not move the first hit off the control
+        // byte itself.
+        assert_eq!(super::find_interest(b"abc\x01\x0e", 0, b'"'), Some(3));
         // Needles inside the final partial word, and no needle at all.
         for pad in 0..=8 {
             let bytes = [vec![b'a'; pad], vec![b'"']].concat();
