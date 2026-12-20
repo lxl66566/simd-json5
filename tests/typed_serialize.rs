@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use serde::Serialize;
-use simd_json5::{Map, Str, Value, to_string, to_string_pretty, typed};
+use simd_json5::{Map, Str, Value, to_string, to_string_pretty, to_vec, typed};
 
 #[derive(Serialize)]
 struct Sample {
@@ -286,5 +286,43 @@ fn none_char_and_128_bit_integers_match_serde_json() {
     assert_eq!(
         typed::to_string_pretty(&u128::MAX).unwrap(),
         serde_json::to_string_pretty(&u128::MAX).unwrap()
+    );
+}
+
+/// Repeated integers in object and array positions reuse the typed integer
+/// memo and must stay byte-identical to the DOM serializer, including
+/// collisions, negatives and values above `i64::MAX`.
+#[test]
+fn repeated_integers_match_dom() {
+    let mut pairs: Vec<(Str<'static>, Value<'static>)> = Vec::new();
+    let nums = [
+        Value::U64(0),
+        Value::U64(1),
+        Value::U64(129),
+        Value::U64(1025),
+        Value::U64(1025),
+        Value::I64(-1),
+        Value::I64(-1),
+        Value::I64(i64::MIN),
+        Value::U64(i64::MAX as u64),
+        Value::U64(129),
+        Value::U64(u64::MAX),
+        Value::U64(0),
+    ];
+    let mut i = 0usize;
+    for n in &nums {
+        for _ in 0..6 {
+            let key = Str::Dynamic(format!("k{i:04}"));
+            let value = n.clone();
+            pairs.push((key, Value::Array(vec![value.clone(), value])));
+            i += 1;
+        }
+    }
+    let value = Value::Object(pairs.into_iter().collect());
+    assert_eq!(typed::to_string(&value).unwrap(), to_string(&value));
+    assert_eq!(typed::to_vec(&value).unwrap(), to_vec(&value));
+    assert_eq!(
+        typed::to_string_pretty(&value).unwrap(),
+        to_string_pretty(&value)
     );
 }

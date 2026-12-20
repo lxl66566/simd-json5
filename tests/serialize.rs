@@ -649,3 +649,70 @@ fn pretty_indent_deep_nesting() {
         assert_eq!(to_string_pretty(&value), expected(depth), "depth = {depth}");
     }
 }
+
+/// Repeated non-negative integers in object position go through the
+/// per-serialization digit memo; repeated runs, low-bit slot collisions,
+/// negatives and out-of-range unsigned values must all reproduce the
+/// reference decimal text.
+#[test]
+fn repeated_integers_with_memo_collisions() {
+    let mut object: Vec<(String, Value<'static>)> = Vec::new();
+    let mut expected = serde_json::Map::new();
+    let nums: [i64; 16] = [
+        0,
+        1,
+        129,
+        257,
+        1025,
+        -1,
+        -129,
+        i64::MIN,
+        i64::MAX,
+        -1,
+        1025,
+        1,
+        0,
+        257,
+        -129,
+        1025,
+    ];
+    let mut i = 0usize;
+    for &n in &nums {
+        // Eight copies of each value after a run of slot-sharing values: the
+        // first sighting marks the slot, the second stores digits, later
+        // copies hit, and the next slot-sharing value evicts or replaces it.
+        for _ in 0..8 {
+            let key = format!("k{i:04}");
+            let value = if n >= 0 {
+                Value::U64(n.cast_unsigned())
+            } else {
+                Value::I64(n)
+            };
+            let number = if n >= 0 {
+                serde_json::Value::from(n.cast_unsigned())
+            } else {
+                serde_json::Value::from(n)
+            };
+            object.push((key.clone(), value));
+            expected.insert(key, number);
+            i += 1;
+        }
+    }
+    for _ in 0..8 {
+        let key = format!("k{i:04}");
+        object.push((key.clone(), Value::U64(u64::MAX)));
+        expected.insert(key, serde_json::Value::from(u64::MAX));
+        i += 1;
+    }
+    let map: Map<'_> = object
+        .into_iter()
+        .map(|(k, v)| (Str::Dynamic(k), v))
+        .collect();
+    let value = Value::Object(map);
+    let expected = serde_json::Value::Object(expected);
+    assert_eq!(to_string(&value), serde_json::to_string(&expected).unwrap());
+    assert_eq!(
+        String::from_utf8(to_vec(&value)).unwrap(),
+        serde_json::to_string(&expected).unwrap()
+    );
+}

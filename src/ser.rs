@@ -20,7 +20,7 @@
 // hot Vec string path folds into the writer loops.
 #![allow(clippy::inline_always)]
 
-use core::ptr;
+use core::{mem::MaybeUninit, ptr};
 
 #[cfg(target_arch = "aarch64")]
 use fearless_simd::Neon;
@@ -164,6 +164,21 @@ trait Sink {
         self.extend(bytes);
     }
 
+    /// Write a signed integer in decimal. Sinks with a formatted-value memo
+    /// reuse repeated digits.
+    #[inline]
+    fn extend_i64(&mut self, value: i64) {
+        let mut buffer = itoa::Buffer::new();
+        self.extend(buffer.format(value).as_bytes());
+    }
+
+    /// Write an unsigned integer in decimal.
+    #[inline]
+    fn extend_u64(&mut self, value: u64) {
+        let mut buffer = itoa::Buffer::new();
+        self.extend(buffer.format(value).as_bytes());
+    }
+
     /// Write `bytes` as a quoted, escaped string. Returns `false` when the
     /// sink cannot write directly; the caller then appends through `push` and
     /// `extend`.
@@ -255,6 +270,47 @@ struct VecSink {
     end: *mut u8,
     /// Clean-string kernel selected once for the current CPU.
     clean: CleanFn,
+    /// Formatted integers written so far, indexed by the value's low bits.
+    int_cache: IntCache,
+}
+
+/// Direct-mapped memo of formatted unsigned and non-negative decimal digits
+/// for the owned sink.
+///
+/// Documents that reference repeated identifiers format the same integer
+/// many times; once a value is seen twice its digits are cached and later
+/// occurrences copy them instead of running the integer formatter again.
+const INT_CACHE_LEN: usize = 512;
+/// Low-bit slot mask matching `INT_CACHE_LEN - 1`.
+const INT_CACHE_MASK: u64 = INT_CACHE_LEN as u64 - 1;
+
+/// Slot length marking a value that has been seen once but has no cached
+/// digits yet. Formatted values hold at most 20 digits.
+const INT_SEEN_ONLY: u8 = u8::MAX;
+
+struct IntCache {
+    /// `0` is empty, [`INT_SEEN_ONLY`] is seen once, and `1..=20` is the
+    /// cached digit count.
+    lens: [u8; INT_CACHE_LEN],
+    keys: [MaybeUninit<u64>; INT_CACHE_LEN],
+    digits: [[MaybeUninit<u8>; 20]; INT_CACHE_LEN],
+}
+
+impl IntCache {
+    fn new() -> Self {
+        Self {
+            lens: [0; INT_CACHE_LEN],
+            keys: [MaybeUninit::uninit(); INT_CACHE_LEN],
+            digits: [[MaybeUninit::uninit(); 20]; INT_CACHE_LEN],
+        }
+    }
+}
+
+/// Sequential identifiers spread across the low table bits; only the low
+/// nine bits select the slot, keeping the lookup to one mask.
+#[inline(always)]
+fn int_cache_slot(value: u64) -> usize {
+    usize::try_from(value & INT_CACHE_MASK).unwrap_or(0)
 }
 
 impl VecSink {
@@ -268,6 +324,80 @@ impl VecSink {
             ptr,
             end,
             clean,
+            int_cache: IntCache::new(),
+        }
+    }
+
+    /// Write the decimal digits of `value`. A cached formatting of the same
+    /// value is copied directly; other values fall back to the out-of-line
+    /// formatter.
+    #[inline(always)]
+    fn write_u64(&mut self, value: u64) {
+        let slot = int_cache_slot(value);
+        let len = self.int_cache.lens[slot];
+        if len != 0 && len != INT_SEEN_ONLY {
+            // SAFETY: non-empty slots always store a key.
+            if unsafe { self.int_cache.keys[slot].assume_init() } == value {
+                let digits = usize::from(len);
+                if self.remaining() < digits {
+                    self.grow(digits);
+                }
+                let src = self.int_cache.digits[slot].as_ptr().cast::<u8>();
+                // SAFETY: cached slots hold `digits` initialized bytes,
+                // `grow` only reallocates the output vector, and the cursor
+                // has room for `digits` bytes.
+                unsafe {
+                    copy_bytes_up_to_24(self.ptr, core::slice::from_raw_parts(src, digits));
+                    self.ptr = self.ptr.add(digits);
+                }
+                return;
+            }
+        }
+        self.write_u64_miss(value);
+    }
+
+    /// Out-of-line formatting and memo update for [`VecSink::write_u64`]
+    /// misses. The second sighting of a value stores its digits for reuse.
+    #[inline(never)]
+    fn write_u64_miss(&mut self, value: u64) {
+        let slot = int_cache_slot(value);
+        let cache_digits = self.int_cache.lens[slot] == INT_SEEN_ONLY
+            // SAFETY: the seen-only state always stored a key.
+            && unsafe { self.int_cache.keys[slot].assume_init() } == value;
+        self.int_cache.keys[slot].write(value);
+        if !cache_digits {
+            self.int_cache.lens[slot] = INT_SEEN_ONLY;
+        }
+        let mut buffer = itoa::Buffer::new();
+        let bytes = buffer.format(value).as_bytes();
+        self.extend(bytes);
+        if cache_digits {
+            self.int_cache.lens[slot] = u8::try_from(bytes.len()).unwrap_or(INT_SEEN_ONLY);
+            // SAFETY: a `u64` has at most 20 decimal digits, matching the
+            // slot's digit buffer, and `copy_bytes_up_to_24` writes exactly
+            // `bytes.len()` bytes.
+            unsafe {
+                copy_bytes_up_to_24(self.int_cache.digits[slot].as_mut_ptr().cast::<u8>(), bytes);
+            }
+        }
+    }
+
+    /// Format a negative `i64` through the uncached path. Kept out of line so
+    /// the memoized non-negative arms stay small in the writer loops.
+    #[inline(never)]
+    fn write_i64_uncached(&mut self, value: i64) {
+        let mut buffer = itoa::Buffer::new();
+        self.extend(buffer.format(value).as_bytes());
+    }
+
+    /// Write a signed integer: non-negative values share the unsigned memo,
+    /// negative values format through the uncached path.
+    #[inline(always)]
+    fn write_i64(&mut self, value: i64) {
+        if value >= 0 {
+            self.write_u64(value.cast_unsigned());
+        } else {
+            self.write_i64_uncached(value);
         }
     }
 
@@ -767,6 +897,16 @@ impl Sink for VecSink {
     }
 
     #[inline(always)]
+    fn extend_i64(&mut self, value: i64) {
+        self.write_i64(value);
+    }
+
+    #[inline(always)]
+    fn extend_u64(&mut self, value: u64) {
+        self.write_u64(value);
+    }
+
+    #[inline(always)]
     fn write_string(&mut self, bytes: &[u8]) -> bool {
         // Quote, clean form and the padded tail word the short-string scan
         // may store after the quote.
@@ -906,6 +1046,16 @@ impl<S: Sink + ?Sized> Sink for &mut S {
     #[inline]
     fn extend_float(&mut self, bytes: &[u8]) {
         (**self).extend_float(bytes);
+    }
+
+    #[inline]
+    fn extend_i64(&mut self, value: i64) {
+        (**self).extend_i64(value);
+    }
+
+    #[inline]
+    fn extend_u64(&mut self, value: u64) {
+        (**self).extend_u64(value);
     }
 
     #[inline]
@@ -1076,14 +1226,8 @@ impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
             Value::Null => self.out.extend_after_key(b"null"),
             Value::Bool(true) => self.out.extend_after_key(b"true"),
             Value::Bool(false) => self.out.extend_after_key(b"false"),
-            Value::I64(n) => {
-                let mut buffer = itoa::Buffer::new();
-                self.out.extend(buffer.format(*n).as_bytes());
-            },
-            Value::U64(n) => {
-                let mut buffer = itoa::Buffer::new();
-                self.out.extend(buffer.format(*n).as_bytes());
-            },
+            Value::I64(n) => self.out.extend_i64(*n),
+            Value::U64(n) => self.out.extend_u64(*n),
             Value::F64(n) => self.write_f64(*n),
             Value::Str(s) => self.write_escaped(s.as_str()),
             Value::Array(items) => {
@@ -2177,7 +2321,7 @@ pub(crate) mod serde_impls {
         ser::{self, Error as _, Impossible},
     };
 
-    use super::{VecSink, Writer};
+    use super::{Sink, VecSink, Writer};
     use crate::{
         Error, Result,
         value::{Map, Str, Value},
@@ -2257,15 +2401,13 @@ pub(crate) mod serde_impls {
 
         #[inline(always)]
         fn serialize_i64(self, v: i64) -> Result<()> {
-            let mut buffer = itoa::Buffer::new();
-            self.writer.out.extend(buffer.format(v).as_bytes());
+            self.writer.out.extend_i64(v);
             Ok(())
         }
 
         #[inline(always)]
         fn serialize_u64(self, v: u64) -> Result<()> {
-            let mut buffer = itoa::Buffer::new();
-            self.writer.out.extend(buffer.format(v).as_bytes());
+            self.writer.out.extend_u64(v);
             Ok(())
         }
 
