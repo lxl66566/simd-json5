@@ -658,7 +658,7 @@ fn pretty_indent_deep_nesting() {
 fn repeated_integers_with_memo_collisions() {
     let mut object: Vec<(String, Value<'static>)> = Vec::new();
     let mut expected = serde_json::Map::new();
-    let nums: [i64; 16] = [
+    let nums: [i64; 17] = [
         0,
         1,
         129,
@@ -675,6 +675,7 @@ fn repeated_integers_with_memo_collisions() {
         257,
         -129,
         1025,
+        1_234_567_890_123_456,
     ];
     let mut i = 0usize;
     for &n in &nums {

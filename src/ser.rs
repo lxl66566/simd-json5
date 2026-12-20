@@ -285,15 +285,19 @@ const INT_CACHE_LEN: usize = 512;
 const INT_CACHE_MASK: u64 = INT_CACHE_LEN as u64 - 1;
 
 /// Slot length marking a value that has been seen once but has no cached
-/// digits yet. Formatted values hold at most 20 digits.
+/// digits yet.
 const INT_SEEN_ONLY: u8 = u8::MAX;
 
+/// Cached digit bytes per slot. Longer decimal values keep the seen-only
+/// state and format on every occurrence.
+const INT_CACHE_DIGITS: usize = 16;
+
 struct IntCache {
-    /// `0` is empty, [`INT_SEEN_ONLY`] is seen once, and `1..=20` is the
+    /// `0` is empty, [`INT_SEEN_ONLY`] is seen once, and `1..=16` is the
     /// cached digit count.
     lens: [u8; INT_CACHE_LEN],
     keys: [MaybeUninit<u64>; INT_CACHE_LEN],
-    digits: [[MaybeUninit<u8>; 20]; INT_CACHE_LEN],
+    digits: [[MaybeUninit<u8>; INT_CACHE_DIGITS]; INT_CACHE_LEN],
 }
 
 impl IntCache {
@@ -301,7 +305,7 @@ impl IntCache {
         Self {
             lens: [0; INT_CACHE_LEN],
             keys: [MaybeUninit::uninit(); INT_CACHE_LEN],
-            digits: [[MaybeUninit::uninit(); 20]; INT_CACHE_LEN],
+            digits: [[MaybeUninit::uninit(); INT_CACHE_DIGITS]; INT_CACHE_LEN],
         }
     }
 }
@@ -339,15 +343,21 @@ impl VecSink {
             // SAFETY: non-empty slots always store a key.
             if unsafe { self.int_cache.keys[slot].assume_init() } == value {
                 let digits = usize::from(len);
-                if self.remaining() < digits {
-                    self.grow(digits);
+                // The cached digits occupy a full 16-byte slot; the bytes
+                // past `digits` land in the output's slack and are either
+                // overwritten later or excluded from the committed length.
+                if self.remaining() < INT_CACHE_DIGITS {
+                    self.grow(INT_CACHE_DIGITS);
                 }
                 let src = self.int_cache.digits[slot].as_ptr().cast::<u8>();
-                // SAFETY: cached slots hold `digits` initialized bytes,
-                // `grow` only reallocates the output vector, and the cursor
-                // has room for `digits` bytes.
+                // SAFETY: cached slots have all 16 bytes initialized (digits
+                // then space padding), `grow` only reallocates the output
+                // vector, and the cursor has room for 16 bytes.
                 unsafe {
-                    copy_bytes_up_to_24(self.ptr, core::slice::from_raw_parts(src, digits));
+                    let head = src.cast::<u64>().read_unaligned();
+                    let tail = src.add(8).cast::<u64>().read_unaligned();
+                    self.ptr.cast::<u64>().write_unaligned(head);
+                    self.ptr.add(8).cast::<u64>().write_unaligned(tail);
                     self.ptr = self.ptr.add(digits);
                 }
                 return;
@@ -371,13 +381,18 @@ impl VecSink {
         let mut buffer = itoa::Buffer::new();
         let bytes = buffer.format(value).as_bytes();
         self.extend(bytes);
-        if cache_digits {
+        if cache_digits && bytes.len() <= INT_CACHE_DIGITS {
             self.int_cache.lens[slot] = u8::try_from(bytes.len()).unwrap_or(INT_SEEN_ONLY);
-            // SAFETY: a `u64` has at most 20 decimal digits, matching the
-            // slot's digit buffer, and `copy_bytes_up_to_24` writes exactly
-            // `bytes.len()` bytes.
+            // SAFETY: `bytes.len() <= INT_CACHE_DIGITS`, and the slot has room
+            // for `INT_CACHE_DIGITS` bytes. Fill the whole slot with spaces
+            // first so hit copies can read it without a length branch.
             unsafe {
-                copy_bytes_up_to_24(self.int_cache.digits[slot].as_mut_ptr().cast::<u8>(), bytes);
+                let dst = self.int_cache.digits[slot].as_mut_ptr().cast::<u8>();
+                dst.cast::<u64>().write_unaligned(0x2020_2020_2020_2020);
+                dst.add(8)
+                    .cast::<u64>()
+                    .write_unaligned(0x2020_2020_2020_2020);
+                copy_bytes(dst, bytes);
             }
         }
     }

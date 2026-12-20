@@ -308,6 +308,7 @@ fn repeated_integers_match_dom() {
         Value::U64(129),
         Value::U64(u64::MAX),
         Value::U64(0),
+        Value::U64(1_234_567_890_123_456),
     ];
     let mut i = 0usize;
     for n in &nums {
