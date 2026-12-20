@@ -182,6 +182,27 @@ trait Sink {
         self.extend(bytes);
     }
 
+    /// Write `sep`, `open`, `first`, `sep2`, `second` and `close`. Sinks with
+    /// a cursor fuse all six into one reserved write; the default keeps the
+    /// step-by-step behavior.
+    #[inline]
+    fn extend_separated_pair(
+        &mut self,
+        sep: u8,
+        open: u8,
+        first: &[u8],
+        sep2: u8,
+        second: &[u8],
+        close: u8,
+    ) {
+        self.push(sep);
+        self.push(open);
+        self.extend(first);
+        self.push(sep2);
+        self.extend(second);
+        self.push(close);
+    }
+
     /// Write `sep` followed by `bytes` as a quoted, escaped string. Returns
     /// `false` when the sink cannot write directly; the caller then writes
     /// `sep` and the string separately.
@@ -287,9 +308,49 @@ impl VecSink {
         self.reload_cursor();
     }
 
-    /// Escape a dirty string into the cursor's spare capacity. The opening
-    /// quote and `prefix` clean bytes were already speculatively written at
-    /// the cursor by `try_copy_clean`.
+    /// Route a dirty string to the compact short-suffix writer or the general
+    /// path.
+    #[inline(always)]
+    fn write_dirty_dispatch(&mut self, bytes: &[u8], prefix: usize) {
+        let len = bytes.len();
+        if len <= ESCAPE_DIRECT_MAX && len - prefix < 32 {
+            self.write_dirty_short(bytes, prefix);
+        } else {
+            self.write_dirty(bytes, prefix);
+        }
+    }
+
+    /// Escape a dirty string whose suffix after `prefix` is shorter than one
+    /// SWAR word and whose length fits the direct worst-case reservation.
+    #[cold]
+    fn write_dirty_short(&mut self, bytes: &[u8], prefix: usize) {
+        let len = bytes.len();
+        // The extra 8 bytes cover the full-word stores of `escape_byte`.
+        let need = prefix + (len - prefix) * 6 + 2 + 8;
+        let mut p = self.ptr;
+        if self.end.addr() - p.addr() < need {
+            self.grow(need);
+            p = self.ptr;
+            // SAFETY: the scan's speculative quote and clean prefix were lost
+            // when growth moved the allocation; write them again.
+            unsafe {
+                *p = b'"';
+                if prefix != 0 {
+                    copy_bytes(p.add(1), &bytes[..prefix]);
+                }
+            }
+        }
+        // SAFETY: the cursor has room for the worst-case `need` bytes.
+        unsafe {
+            let w = escape_short_suffix(p.add(1 + prefix), bytes, prefix);
+            *w = b'"';
+            self.ptr = w.add(1);
+        }
+    }
+
+    /// Escape a dirty string that needs the exact-size reservation or the
+    /// SWAR tail path. The opening quote and `prefix` clean bytes were already
+    /// speculatively written at the cursor by `try_copy_clean`.
     #[cold]
     fn write_dirty(&mut self, bytes: &[u8], prefix: usize) {
         let len = bytes.len();
@@ -328,11 +389,7 @@ impl VecSink {
             // faster byte-wise than through the SWAR pre-scan.
             let start = p.add(1 + prefix);
             let w = if len - prefix < 32 {
-                let mut w = start;
-                for &b in &bytes[prefix..] {
-                    w = escape_byte(w, b);
-                }
-                w
+                escape_short_suffix(start, bytes, prefix)
             } else {
                 escape_tail(start, bytes, prefix)
             };
@@ -427,6 +484,33 @@ impl VecSink {
         }
     }
 
+    #[inline]
+    fn extend_separated_pair(
+        &mut self,
+        sep: u8,
+        open: u8,
+        first: &[u8],
+        sep2: u8,
+        second: &[u8],
+        close: u8,
+    ) {
+        let len = first.len() + second.len() + 4;
+        if self.remaining() < len {
+            self.grow(len);
+        }
+        // SAFETY: the check above guarantees room for the four separators and
+        // both slices, which cannot overlap the allocation.
+        unsafe {
+            *self.ptr = sep;
+            *self.ptr.add(1) = open;
+            copy_bytes(self.ptr.add(2), first);
+            *self.ptr.add(2 + first.len()) = sep2;
+            copy_bytes(self.ptr.add(3 + first.len()), second);
+            *self.ptr.add(len - 1) = close;
+            self.ptr = self.ptr.add(len);
+        }
+    }
+
     #[inline(always)]
     fn push_after_key(&mut self, byte: u8) {
         // SAFETY: `write_key` / `write_key_separated` reserved `len + 10`
@@ -450,6 +534,22 @@ impl VecSink {
         }
     }
 
+    /// Step the cursor back over the byte most recently written to this sink.
+    ///
+    /// # Safety
+    ///
+    /// The sink must have written at least one byte and must not have grown
+    /// or reloaded the cursor since that write.
+    #[cfg(feature = "serde")]
+    #[inline(always)]
+    unsafe fn pop_last_written(&mut self) {
+        // SAFETY: the caller guarantees the cursor is past the allocation
+        // start and the byte at `ptr - 1` was written by the sink.
+        unsafe {
+            self.ptr = self.ptr.sub(1);
+        }
+    }
+
     /// Write a quoted, possibly escaped string at the cursor. The caller must
     /// have reserved at least `bytes.len() + 9` free bytes.
     #[inline(always)]
@@ -463,7 +563,7 @@ impl VecSink {
             self.ptr = unsafe { self.ptr.add(len + 2) };
             return;
         }
-        self.write_dirty(bytes, prefix);
+        self.write_dirty_dispatch(bytes, prefix);
     }
 
     /// Write `sep` followed by a quoted, possibly escaped string at the
@@ -483,7 +583,7 @@ impl VecSink {
                 self.ptr = quote.add(len + 2);
             } else {
                 self.ptr = quote;
-                self.write_dirty(bytes, prefix);
+                self.write_dirty_dispatch(bytes, prefix);
             }
         }
     }
@@ -506,8 +606,8 @@ impl VecSink {
             }
             return;
         }
-        self.write_dirty(bytes, prefix);
-        // SAFETY: `write_dirty` reserves 8 bytes past the closing quote.
+        self.write_dirty_dispatch(bytes, prefix);
+        // SAFETY: the dirty writers reserve 8 bytes past the closing quote.
         unsafe {
             *self.ptr = b':';
             self.ptr = self.ptr.add(1);
@@ -533,7 +633,7 @@ impl VecSink {
                 self.ptr = quote.add(len + 3);
             } else {
                 self.ptr = quote;
-                self.write_dirty(bytes, prefix);
+                self.write_dirty_dispatch(bytes, prefix);
                 *self.ptr = b':';
                 self.ptr = self.ptr.add(1);
             }
@@ -579,6 +679,19 @@ impl Sink for VecSink {
     #[inline]
     fn extend_separated_opened(&mut self, sep: u8, open: u8, bytes: &[u8]) {
         Self::extend_separated_opened(self, sep, open, bytes);
+    }
+
+    #[inline]
+    fn extend_separated_pair(
+        &mut self,
+        sep: u8,
+        open: u8,
+        first: &[u8],
+        sep2: u8,
+        second: &[u8],
+        close: u8,
+    ) {
+        Self::extend_separated_pair(self, sep, open, first, sep2, second, close);
     }
 
     #[inline]
@@ -689,6 +802,19 @@ impl<S: Sink + ?Sized> Sink for &mut S {
     #[inline]
     fn extend_separated_opened(&mut self, sep: u8, open: u8, bytes: &[u8]) {
         (**self).extend_separated_opened(sep, open, bytes);
+    }
+
+    #[inline]
+    fn extend_separated_pair(
+        &mut self,
+        sep: u8,
+        open: u8,
+        first: &[u8],
+        sep2: u8,
+        second: &[u8],
+        close: u8,
+    ) {
+        (**self).extend_separated_pair(sep, open, first, sep2, second, close);
     }
 
     #[inline]
@@ -810,8 +936,7 @@ impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
                         match item {
                             Value::Array(sub) => {
                                 if let [Value::F64(a), Value::F64(b)] = sub.as_slice() {
-                                    self.write_f64_separated_opened(*a, b',', b'[');
-                                    self.write_f64_separated_closed(*b, b',', b']');
+                                    self.write_f64_pair_separated(*a, *b);
                                 } else {
                                     self.out.push_separated(b',', b'[');
                                     self.write_array_items(sub);
@@ -1053,6 +1178,23 @@ impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
             self.out.push(sep);
             self.out.push(open);
             self.write_nonfinite(n);
+        }
+    }
+
+    /// Write a two-float array body as `,open,a,sep,b]` in one reserved
+    /// write. Non-finite values fall back to the individual writers.
+    #[inline(always)]
+    fn write_f64_pair_separated(&mut self, a: f64, b: f64) {
+        if a.is_finite() && b.is_finite() {
+            let mut buffer_a = zmij::Buffer::new();
+            let first = buffer_a.format_finite(a).as_bytes();
+            let mut buffer_b = zmij::Buffer::new();
+            let second = buffer_b.format_finite(b).as_bytes();
+            self.out
+                .extend_separated_pair(b',', b'[', first, b',', second, b']');
+        } else {
+            self.write_f64_separated_opened(a, b',', b'[');
+            self.write_f64_separated_closed(b, b',', b']');
         }
     }
 
@@ -1311,9 +1453,10 @@ unsafe fn copy_clean_simd<S: Simd>(simd: S, out: *mut u8, bytes: &[u8]) -> usize
     let quote = <S::u8s as SimdBase<S>>::splat(simd, b'"');
     let backslash = <S::u8s as SimdBase<S>>::splat(simd, b'\\');
     let mut i = 0;
+    let mut remaining = len;
     // SAFETY: every slice load and store stays inside the caller's bounds.
     unsafe {
-        while i + width <= len {
+        while remaining >= width {
             let v = <S::u8s as SimdBase<S>>::from_slice(simd, bytes.get_unchecked(i..i + width));
             let mask = (v.simd_lt(ctrl) | v.simd_eq(quote) | v.simd_eq(backslash)).to_bitmask();
             let chunk = *v;
@@ -1322,11 +1465,12 @@ unsafe fn copy_clean_simd<S: Simd>(simd: S, out: *mut u8, bytes: &[u8]) -> usize
                 return i + mask.trailing_zeros() as usize;
             }
             i += width;
+            remaining -= width;
         }
         let ctrl16 = simd.splat_u8x16(0x20);
         let quote16 = simd.splat_u8x16(b'"');
         let backslash16 = simd.splat_u8x16(b'\\');
-        while i + 16 <= len {
+        while remaining >= 16 {
             let v = u8x16::from_slice(simd, bytes.get_unchecked(i..i + 16));
             let mask =
                 (v.simd_lt(ctrl16) | v.simd_eq(quote16) | v.simd_eq(backslash16)).to_bitmask();
@@ -1336,6 +1480,7 @@ unsafe fn copy_clean_simd<S: Simd>(simd: S, out: *mut u8, bytes: &[u8]) -> usize
                 return i + mask.trailing_zeros() as usize;
             }
             i += 16;
+            remaining -= 16;
         }
         if i < len {
             let start = len - 16;
@@ -1552,6 +1697,7 @@ fn needs_escape(bytes: &[u8]) -> bool {
 /// quotes included, or `None` when the sum overflows `usize`. Whole clean
 /// words add their length through the same SWAR test [`needs_escape`] uses;
 /// flagged words and the tail pay the per-byte expansion table.
+#[inline(never)]
 fn escaped_len(bytes: &[u8]) -> Option<usize> {
     let mut len = bytes.len().checked_add(2)?;
     let mut i = 0;
@@ -1636,6 +1782,41 @@ unsafe fn put(w: *mut u8, bytes: &[u8]) -> *mut u8 {
         copy_bytes(w, bytes);
         w.add(bytes.len())
     }
+}
+
+/// Escape `bytes[from..]` byte-wise to `w`, returning the advanced pointer.
+///
+/// # Safety
+///
+/// `w` must point into a region with room for `(bytes.len() - from) * 6 + 8`
+/// bytes.
+#[inline]
+unsafe fn escape_short_suffix(mut w: *mut u8, bytes: &[u8], from: usize) -> *mut u8 {
+    let len = bytes.len();
+    let src = bytes.as_ptr();
+    let mut i = from;
+    // SAFETY: every read stays inside `bytes`; `escape_byte`'s bound covers
+    // the writes.
+    unsafe {
+        while i + 4 <= len {
+            w = escape_byte(w, *src.add(i));
+            w = escape_byte(w, *src.add(i + 1));
+            w = escape_byte(w, *src.add(i + 2));
+            w = escape_byte(w, *src.add(i + 3));
+            i += 4;
+        }
+        let rem = len - i;
+        if rem >= 2 {
+            w = escape_byte(w, *src.add(i));
+            w = escape_byte(w, *src.add(i + 1));
+            if rem == 3 {
+                w = escape_byte(w, *src.add(i + 2));
+            }
+        } else if rem == 1 {
+            w = escape_byte(w, *src.add(i));
+        }
+    }
+    w
 }
 
 /// Escape one byte to `w` and return the advanced pointer.
@@ -2118,7 +2299,13 @@ pub(crate) mod serde_impls {
             Ok(())
         }
 
-        fn serialize_seq(self, _len: Option<usize>) -> Result<Self::SerializeSeq> {
+        fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq> {
+            if len == Some(0) {
+                self.writer.out.push_separated(b'[', b']');
+                let mut seq = self.seq_compound(false);
+                seq.preclosed = true;
+                return Ok(seq);
+            }
             self.writer.out.push(b'[');
             Ok(self.seq_compound(false))
         }
@@ -2184,6 +2371,7 @@ pub(crate) mod serde_impls {
                 writer: self.writer,
                 first: true,
                 variant,
+                preclosed: false,
             }
         }
 
@@ -2202,6 +2390,8 @@ pub(crate) mod serde_impls {
         writer: &'w mut Writer<VecSink, PRETTY>,
         first: bool,
         variant: bool,
+        /// A length hint of zero already wrote `[]`; a late element reopens it.
+        preclosed: bool,
     }
 
     impl<const PRETTY: bool> ser::SerializeSeq for SeqCompound<'_, PRETTY> {
@@ -2212,6 +2402,12 @@ pub(crate) mod serde_impls {
         where
             T: ?Sized + Serialize,
         {
+            if self.preclosed {
+                self.preclosed = false;
+                // SAFETY: `serialize_seq` wrote `]` last and nothing touched
+                // the sink since.
+                unsafe { self.writer.out.pop_last_written() };
+            }
             self.writer.before_item(self.first);
             self.first = false;
             value.serialize(Serializer {
@@ -2220,7 +2416,9 @@ pub(crate) mod serde_impls {
         }
 
         fn end(self) -> Result<()> {
-            self.writer.after_items(self.first, b']');
+            if !self.preclosed {
+                self.writer.after_items(self.first, b']');
+            }
             self.close_variant();
             Ok(())
         }
@@ -2907,6 +3105,46 @@ mod serde_tests {
         );
         assert_eq!(compact(&EmptyMap), "{}");
         assert_eq!(pretty(&EmptyMap), "{}");
+    }
+
+    /// A sequence declared with length hint zero pre-closes to `[]`; a late
+    /// element reopens it so hand-written impls that lie about the hint still
+    /// produce the same bytes as the generic path.
+    #[test]
+    fn zero_length_seq_hint_reopens() {
+        struct LyingSeq;
+        impl Serialize for LyingSeq {
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: serde::Serializer,
+            {
+                use serde::ser::SerializeSeq as _;
+                let mut seq = serializer.serialize_seq(Some(0))?;
+                seq.serialize_element(&1)?;
+                seq.serialize_element(&2)?;
+                seq.end()
+            }
+        }
+
+        assert_eq!(compact(&LyingSeq), "[1,2]");
+        assert_eq!(pretty(&LyingSeq), "[\n  1,\n  2\n]");
+        assert_eq!(compact(&Vec::<u8>::new()), "[]");
+        assert_eq!(pretty(&Vec::<u8>::new()), "[]");
+        let nested = vec![1u8, 2];
+        assert_eq!(
+            compact(&BTreeMap::from([
+                ("empty", Vec::<u8>::new()),
+                ("full", nested.clone())
+            ])),
+            r#"{"empty":[],"full":[1,2]}"#
+        );
+        assert_eq!(
+            pretty(&BTreeMap::from([
+                ("empty", Vec::<u8>::new()),
+                ("full", nested)
+            ])),
+            "{\n  \"empty\": [],\n  \"full\": [\n    1,\n    2\n  ]\n}"
+        );
     }
 
     /// Option keys: `Some(inner)` forwards to the inner value; `None` has no

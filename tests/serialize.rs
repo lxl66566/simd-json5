@@ -284,6 +284,25 @@ fn string_scan_path_boundaries_match_serde_json() {
     }
 }
 
+/// Clean strings and strings with a single escape at every length across the
+/// SIMD chunk boundaries (16, 32, 64 and 128 bytes) must match `serde_json`.
+#[test]
+fn clean_string_simd_length_boundaries() {
+    let ser = |s: &str| to_string(&Value::Str(Str::Static(s)));
+    for len in 0..=130 {
+        let clean = "x".repeat(len);
+        assert_eq!(ser(&clean), serde_json::to_string(&clean).unwrap());
+        if len >= 2 {
+            let mut tail = "x".repeat(len - 1);
+            tail.push('"');
+            assert_eq!(ser(&tail), serde_json::to_string(&tail).unwrap());
+            let mut mid = "x".repeat(len);
+            mid.insert(len / 2, '\n');
+            assert_eq!(ser(&mid), serde_json::to_string(&mid).unwrap());
+        }
+    }
+}
+
 /// Escapes at every alignment relative to the 8-byte SWAR words of the fast
 /// path, including multi-byte sequences straddling word boundaries.
 #[test]
