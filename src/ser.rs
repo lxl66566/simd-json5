@@ -875,8 +875,12 @@ impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
             Value::F64(n) => self.write_f64(*n),
             Value::Str(s) => self.write_escaped(s.as_str()),
             Value::Array(items) => {
-                self.out.push_after_key(b'[');
-                self.write_array_items(items);
+                if items.is_empty() {
+                    self.out.extend_after_key(b"[]");
+                } else {
+                    self.out.push_after_key(b'[');
+                    self.write_array_items(items);
+                }
             },
             Value::Object(_) => unreachable!(),
         }
@@ -2633,6 +2637,10 @@ pub(crate) mod serde_impls {
                 Value::U64(n) => serializer.serialize_u64(*n),
                 Value::F64(n) => serializer.serialize_f64(*n),
                 Value::Str(s) => serializer.serialize_str(s.as_str()),
+                Value::Array(items) if items.is_empty() => {
+                    use serde::ser::SerializeSeq as _;
+                    serializer.serialize_seq(Some(0))?.end()
+                },
                 Value::Array(items) => serialize_array(items, serializer),
                 Value::Object(_) => unreachable!(),
             }
