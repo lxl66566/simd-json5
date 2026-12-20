@@ -4,27 +4,40 @@ A fast, SIMD-accelerated JSON5 parser and serializer for Rust, with optional ser
 
 ## Benchmarks
 
-simd-json5 is the fastest JSON5 implementation on every corpus: 1.9-3.5x faster than `json5` and 12-51x faster than `serde-json5`. Against `serde_json` it parses 1.3-1.7x faster and serializes 1.5-2.8x faster; `sonic-rs` stays 2.5-3.1x ahead on strict-JSON input, while `simd-json` is level to 1.1x ahead.
+simd-json5 is the fastest of the benchmarked JSON5 implementations on every corpus: it parses 2.0-3.5x faster than `json5` and 12-50x faster than `serde-json5`, and serializes 12-33x faster than `json5` and 5.2-34x faster than `serde-json5`. Against `serde_json` it parses 1.4-1.8x faster and serializes 1.5-2.8x faster. On strict-JSON input it serializes 1.4-2.2x faster than `sonic-rs` (1.3-2.1x against the native build), while `sonic-rs` parses 2.4-3.0x faster (3.1-4.0x with `-C target-cpu=native`); `simd-json` is 1.0-1.5x faster on parse and 1.9-4.0x slower on serialize. The canonical-API serialization ratios include the writer-layer difference between simd-json5's direct DOM writer and the other crates' generic serde serializers; see the serde-layer table below.
+
+Measured on AMD Ryzen 9 7945HX on 2026-12-20 with rustc 1.102.0-nightly (3839a756d 2026-12-08), 1% CI precision, 10s cap per bench. Tourbillon reports CPU frequency scaling active on CPUs 0-31: 1492-5386 MHz; values are single-run medians from `benches/results/benchmarks.json`, so small gaps within run-to-run noise and code layout variation are not ordered.
+
+Bold marks the fastest value in each row across default and native builds. `sonic-rs-native` is a separate annotation: only `sonic-rs` varies build mode because it enables AVX2/PCLMUL kernels at compile time, whereas simd-json5 and simd-json select SIMD kernels at runtime in the default build. The JSON crates serialize their own DOM types through their canonical APIs: `simd-json5::to_vec` writes `simd_json5::Value` directly, while `serde_json::Value`, `simd_json::BorrowedValue` and `sonic_rs::Value` go through each crate's generic `serde::Serialize` serializer; `json5` and `serde-json5` serialize `serde_json::Value` through their serde APIs. `json5` always emits pretty-printed JSON5 (larger output, so input-byte throughput understates its codec speed); on `json5.json5` the `serde_json::Value` setups degrade `Infinity`/`NaN` literals to `null`. The workspace enables `serde_json`'s `preserve_order` and `float_roundtrip` features for all rows. The corpus mix is three object/key-heavy JSON files plus one synthetic JSON5 file; `canada.json` is f64-array-heavy.
 
 Parse throughput, decimal MB/s, higher is better:
 
-| Corpus            | simd-json5 | json5 | serde-json5 | serde_json | simd-json | sonic-rs |
-| ----------------- | ---------: | ----: | ----------: | ---------: | --------: | -------: |
-| twitter.json      |    **804** |   228 |          16 |        462 |       765 |     2112 |
-| citm_catalog.json |    **994** |   326 |          32 |        628 |      1000 |     2451 |
-| canada.json       |    **480** |   217 |          38 |        356 |       524 |     1481 |
-| json5.json5       |    **365** |   187 |          31 |          - |         - |        - |
+| Corpus            |      simd-json5 |           json5 |     serde-json5 |      serde_json |       simd-json |        sonic-rs | sonic-rs-native |
+| ----------------- | --------------: | --------------: | --------------: | --------------: | --------------: | --------------: | --------------: |
+| twitter.json      |             807 |             232 |              16 |             455 |           1,184 |           2,134 |       **3,192** |
+| citm_catalog.json |           1,002 |             335 |              33 |             622 |           1,207 |           2,435 |       **3,981** |
+| canada.json       |             501 |             224 |              39 |             367 |             510 |           1,487 |       **1,539** |
+| json5.json5       |         **366** |             188 |              30 |               - |               - |               - |               - |
 
 Serialization throughput, decimal MB/s, higher is better:
 
-| Corpus            | simd-json5 | json5 | serde-json5 | serde_json |
-| ----------------- | ---------: | ----: | ----------: | ---------: |
-| twitter.json      |   **7876** |   234 |         234 |       2813 |
-| citm_catalog.json |   **9387** |   414 |         598 |       5330 |
-| canada.json       |   **1635** |   106 |         317 |       1096 |
-| json5.json5       |   **3237** |   282 |         349 |          - |
+| Corpus            |      simd-json5 |           json5 |     serde-json5 |      serde_json |       simd-json |        sonic-rs | sonic-rs-native |
+| ----------------- | --------------: | --------------: | --------------: | --------------: | --------------: | --------------: | --------------: |
+| twitter.json      |       **7,881** |             240 |             232 |           2,817 |           1,995 |           3,592 |           3,722 |
+| citm_catalog.json |       **9,216** |             435 |             713 |           5,098 |           3,893 |           4,604 |           4,623 |
+| canada.json       |       **1,618** |             114 |             314 |           1,094 |             837 |           1,121 |           1,241 |
+| json5.json5       |       **3,244** |             281 |             357 |               - |               - |               - |               - |
 
-Reproduce with `uv run benches/report.py --run`; `cargo bench --bench parse --bench serialize` runs the full tourbillon suites.
+Serde-layer serialization throughput, decimal MB/s, higher is better. `simd-json5` uses `typed::to_vec` (its serde serializer); the other JSON crates serialize through generic serde and reuse their canonical rows above (including `sonic-rs-native`), and the JSON5 crates use their serde APIs:
+
+| Corpus            | simd-json5 (serde) |           json5 |     serde-json5 |      serde_json |       simd-json |        sonic-rs | sonic-rs-native |
+| ----------------- | -----------------: | --------------: | --------------: | --------------: | --------------: | --------------: | --------------: |
+| twitter.json      |          **7,304** |             240 |             232 |           2,817 |           1,995 |           3,592 |           3,722 |
+| citm_catalog.json |          **9,207** |             435 |             713 |           5,098 |           3,893 |           4,604 |           4,623 |
+| canada.json       |              1,134 |             114 |             314 |           1,094 |             837 |           1,121 |       **1,241** |
+| json5.json5       |          **3,034** |             281 |             357 |               - |               - |               - |               - |
+
+Reproduce with `uv run benches/report.py --run --full`; `cargo bench --bench parse --bench serialize` runs the full tourbillon suites.
 
 ## Usage
 

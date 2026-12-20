@@ -9,8 +9,10 @@ Reads the run documents written to target/tourbillon/{parse,serialize}.json
 by `cargo bench --bench <target> -- --json ...` and writes the JSON record
 plus parse.svg / serialize.svg throughput charts for the README. Each bench
 target is a separate executable with its own fingerprint, so each writes its
-own document. The record file has a fixed name so the repo carries exactly
-one latest benchmark record.
+own document. A second pair of documents, `{parse,serialize}-native.json`,
+measures `sonic-rs` compiled with `-C target-cpu=native`; only that row is
+recorded, as `sonic-rs-native`. The record file has a fixed name so the repo
+carries exactly one latest benchmark record.
 
 Throughput uses the median (robust against tail noise, matching ab.py); the
 mean is kept in the record for reference.
@@ -21,7 +23,8 @@ Usage: uv run benches/report.py [--run] [--full]
 --run executes the benches first with a quick configuration (2% precision,
 3 s cap per bench). --full measures with tighter settings (1% precision,
 10 s cap). Both run every group; the record keeps the README comparison
-groups only.
+groups plus the typed/slice diagnostics. The native sonic-rs documents are
+measured on each run with the same precision and time cap.
 """
 
 from __future__ import annotations
@@ -30,6 +33,7 @@ import argparse
 import datetime as dt
 import json
 import math
+import os
 import platform
 import subprocess
 import sys
@@ -40,49 +44,86 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.patches import Patch
-from matplotlib.ticker import FuncFormatter, NullFormatter
+from matplotlib.ticker import FuncFormatter
 
 REPO = Path(__file__).resolve().parents[1]
 RUN_DIR = REPO / "target" / "tourbillon"
 RUN_JSON = {target: RUN_DIR / f"{target}.json" for target in ("parse", "serialize")}
+NATIVE_RUN_JSON = {
+    target: RUN_DIR / f"{target}-native.json" for target in ("parse", "serialize")
+}
+NATIVE_IMPL = "sonic-rs"
 DATA = REPO / "benches" / "data"
 RESULTS = REPO / "benches" / "results"
 RECORD = RESULTS / "benchmarks.json"
 
 CORPORA = ["twitter.json", "citm_catalog.json", "canada.json", "json5.json5"]
-IMPLS = ["simd-json5", "json5", "serde-json5", "serde_json", "simd-json", "sonic-rs"]
+IMPLS = [
+    "simd-json5",
+    "json5",
+    "serde-json5",
+    "serde_json",
+    "simd-json",
+    "sonic-rs",
+    "sonic-rs-native",
+]
 OURS = "simd-json5"
 JSON5_IMPLS = {"json5", "serde-json5"}
+# Engineering sample model strings reported by /proc/cpuinfo.
+CPU_ALIASES = {
+    "AMD Eng Sample: 100-000000870-32_Y": "AMD Ryzen 9 7945HX",
+}
 
 COLOR_OURS = "#d1495b"
 COLOR_JSON5 = "#3d6fb4"
 COLOR_JSON = "#8a8f98"
+COLOR_JSON_NATIVE = "#b9bec7"
 
 
 def color(impl: str) -> str:
     if impl == OURS:
         return COLOR_OURS
-    return COLOR_JSON5 if impl in JSON5_IMPLS else COLOR_JSON
+    if impl in JSON5_IMPLS:
+        return COLOR_JSON5
+    return COLOR_JSON_NATIVE if impl.endswith("-native") else COLOR_JSON
 
 
-def collect_run() -> list[dict]:
+def load_docs() -> dict[tuple[str, bool], dict]:
+    docs = {}
+    for native, mapping in ((False, RUN_JSON), (True, NATIVE_RUN_JSON)):
+        for target, path in mapping.items():
+            if path.is_file():
+                docs[(target, native)] = json.loads(path.read_text())
+    if len({doc["config_hash"] for doc in docs.values()}) > 1:
+        sys.exit("run documents used different configs; rerun benches/report.py --run")
+    for target in RUN_JSON:
+        generic = docs.get((target, False))
+        native = docs.get((target, True))
+        if generic and native and native["session_start"] < generic["session_start"]:
+            sys.exit(
+                f"{NATIVE_RUN_JSON[target].name} is older than {RUN_JSON[target].name}; "
+                "rerun benches/report.py --run"
+            )
+    return docs
+
+
+def collect_run(docs: dict[tuple[str, bool], dict]) -> list[dict]:
     """Latest results for every comparison benchmark.
 
     Bench ids are `benchmark/corpus/implementation`; `parse/slice` and
     `parse/typed` (and `serialize/typed`) carry an extra path segment and are
-    diagnostics, not README comparison rows.
+    collected as diagnostics instead.
     """
     out = []
-    for path in RUN_JSON.values():
-        if not path.is_file():
-            continue
-        doc = json.loads(path.read_text())
+    for (_, native), doc in docs.items():
         for result in doc["results"]:
             parts = result["id"].split("/")
-            if len(parts) != 3:
+            if len(parts) != 3 or native:
                 continue
             benchmark, corpus, impl = parts
-            if benchmark not in ("parse", "serialize") or corpus not in CORPORA or impl not in IMPLS:
+            if benchmark not in ("parse", "serialize") or corpus not in CORPORA:
+                continue
+            if impl not in IMPLS:
                 continue
             estimate = result["estimate"]
             out.append({
@@ -92,23 +133,106 @@ def collect_run() -> list[dict]:
                 "mean_ns": estimate["mean_ns"],
                 "median_ns": estimate["median_ns"],
                 "mad_ns": estimate["mad_ns"],
+                "ci_ns": estimate.get("ci"),
                 "samples": result["samples"]["count"],
+                "clone_share_pct": result.get("clone_share_pct"),
+            })
+    for (target, native), doc in docs.items():
+        if not native:
+            continue
+        for result in doc["results"]:
+            parts = result["id"].split("/")
+            if len(parts) != 3:
+                continue
+            benchmark, corpus, impl = parts
+            if (
+                benchmark not in ("parse", "serialize")
+                or corpus not in CORPORA
+                or impl != NATIVE_IMPL
+            ):
+                continue
+            estimate = result["estimate"]
+            out.append({
+                "benchmark": benchmark,
+                "corpus": corpus,
+                "impl": f"{NATIVE_IMPL}-native",
+                "mean_ns": estimate["mean_ns"],
+                "median_ns": estimate["median_ns"],
+                "mad_ns": estimate["mad_ns"],
+                "ci_ns": estimate.get("ci"),
+                "samples": result["samples"]["count"],
+                "clone_share_pct": result.get("clone_share_pct"),
             })
     return out
 
 
+def collect_diagnostics(docs: dict[tuple[str, bool], dict]) -> list[dict]:
+    out = []
+    for (_, native), doc in docs.items():
+        if native:
+            continue
+        for result in doc["results"]:
+            parts = result["id"].split("/")
+            if len(parts) != 4 or parts[1] not in ("slice", "typed"):
+                continue
+            benchmark, corpus, impl = "/".join(parts[:2]), parts[2], parts[3]
+            if corpus not in CORPORA:
+                continue
+            estimate = result["estimate"]
+            out.append({
+                "benchmark": benchmark,
+                "corpus": corpus,
+                "impl": impl,
+                "mean_ns": estimate["mean_ns"],
+                "median_ns": estimate["median_ns"],
+                "mad_ns": estimate["mad_ns"],
+                "ci_ns": estimate.get("ci"),
+                "samples": result["samples"]["count"],
+                "clone_share_pct": result.get("clone_share_pct"),
+            })
+    out.sort(key=lambda r: (r["benchmark"], CORPORA.index(r["corpus"]), r["impl"]))
+    return out
+
+
+def cargo_env(native: bool) -> dict[str, str]:
+    env = os.environ.copy()
+    if "CARGO_ENCODED_RUSTFLAGS" in env:
+        sys.exit("CARGO_ENCODED_RUSTFLAGS is set; unset it before running report.py")
+    rustflags = env.get("RUSTFLAGS", "").strip()
+    if native:
+        env["RUSTFLAGS"] = f"{rustflags} -C target-cpu=native".strip()
+    elif "target-cpu" in rustflags:
+        sys.exit("RUSTFLAGS contains target-cpu; unset it for the generic run")
+    return env
+
+
 def run_benches(args: argparse.Namespace) -> None:
     RUN_DIR.mkdir(parents=True, exist_ok=True)
-    for target, out in RUN_JSON.items():
-        cmd = [
-            "cargo", "bench", "--bench", target, "--",
-            "--json", str(out),
-            "--no-resume",
-            "--precision", f"{args.precision:g}%",
-            "--max-time", args.max_time,
-        ]
-        print("$ " + " ".join(cmd), flush=True)
-        subprocess.run(cmd, cwd=REPO, check=True)
+    for path in (*RUN_JSON.values(), *NATIVE_RUN_JSON.values()):
+        path.unlink(missing_ok=True)
+    common = [
+        "--no-resume",
+        "--precision", f"{args.precision:g}%",
+        "--max-time", args.max_time,
+    ]
+    generic_env = cargo_env(False)
+    native_env = cargo_env(True)
+    runs = [
+        (RUN_JSON, lambda target: [], generic_env),
+        (NATIVE_RUN_JSON, lambda target: [NATIVE_IMPL], native_env),
+    ]
+    for mapping, prefix_args, env in runs:
+        for target, out in mapping.items():
+            cmd = [
+                "cargo", "bench", "--bench", target, "--",
+                *prefix_args(target),
+                "--json", str(out),
+                *common,
+            ]
+            flags = env.get("RUSTFLAGS", "").strip()
+            shown = f"RUSTFLAGS={flags} " if flags else ""
+            print(f"$ {shown}" + " ".join(cmd), flush=True)
+            subprocess.run(cmd, cwd=REPO, check=True, env=env)
 
 
 def environment() -> dict:
@@ -118,6 +242,7 @@ def environment() -> dict:
             if line.startswith("model name"):
                 cpu = line.split(":", 1)[1].strip()
                 break
+    cpu = CPU_ALIASES.get(cpu, cpu)
     rustc = subprocess.run(
         ["rustc", "--version"], capture_output=True, text=True, check=True
     ).stdout.strip()
@@ -161,7 +286,7 @@ def plot(record: dict, bench: str, path: Path) -> None:
     height = 3.2 * nrows + 0.9
     fig, axes = plt.subplots(nrows, 2, figsize=(10, height), squeeze=False)
     fig.subplots_adjust(
-        left=0.09, right=0.985, top=1 - 0.55 / height, bottom=0.85 / height,
+        left=0.125, right=0.985, top=1 - 0.55 / height, bottom=0.85 / height,
         hspace=0.55, wspace=0.75,
     )
 
@@ -174,18 +299,14 @@ def plot(record: dict, bench: str, path: Path) -> None:
         ax.barh(y, values, color=colors, height=0.62)
         ax.set_yticks(y, names, fontsize=9)
         ax.invert_yaxis()
-        ax.set_xscale("log")
-        # rows are sorted fastest-first; leave ~0.8 decades on the right for
-        # the value labels and half a decade on the left for breathing room
-        ax.set_xlim(values[-1] / 3, values[0] * 8)
+        top = max(values)
+        ax.set_xlim(0, top * 1.15)
         ax.xaxis.set_major_formatter(FuncFormatter(lambda x, _: f"{x:g}"))
-        ax.xaxis.set_minor_formatter(NullFormatter())
         ax.grid(axis="x", which="major", alpha=0.35)
-        ax.grid(axis="x", which="minor", alpha=0.12)
         ax.set_axisbelow(True)
         ax.tick_params(axis="x", labelsize=8)
         for yi, v in zip(y, values):
-            ax.text(v * 1.25, yi, fmt_mb(v), va="center", fontsize=8, color="#333")
+            ax.text(v + top * 0.015, yi, fmt_mb(v), va="center", fontsize=8, color="#333")
         ax.set_title(f"{corpus} ({fmt_size(record['corpus_bytes'][corpus])})", fontsize=11)
 
     for ax in axes.flat[len(cells):]:
@@ -195,11 +316,12 @@ def plot(record: dict, bench: str, path: Path) -> None:
         Patch(color=COLOR_OURS, label="simd-json5 (this crate)"),
         Patch(color=COLOR_JSON5, label="other JSON5 implementations"),
         Patch(color=COLOR_JSON, label="JSON implementations"),
+        Patch(color=COLOR_JSON_NATIVE, label="sonic-rs with -C target-cpu=native"),
     ]
-    fig.suptitle(f"{bench} throughput (MB/s, log scale, higher is better)", fontsize=13)
+    fig.suptitle(f"{bench} throughput (MB/s, higher is better)", fontsize=13)
     fig.legend(
         handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.055),
-        ncol=3, fontsize=9, frameon=False,
+        ncol=4, fontsize=8, frameon=False,
     )
     fig.text(
         0.5, 0.004,
@@ -248,13 +370,29 @@ def main() -> None:
 
     if not any(path.is_file() for path in RUN_JSON.values()):
         sys.exit(f"no run documents in {RUN_DIR}; run `cargo bench --bench <target> -- --json ...` first")
-    results = collect_run()
+    docs = load_docs()
+    results = collect_run(docs)
     if not results:
         sys.exit("no comparison results found; run the parse and serialize benches first")
+    diagnostics = collect_diagnostics(docs)
 
     sizes = {p.name: p.stat().st_size for p in DATA.iterdir() if p.suffix in (".json", ".json5")}
-    record = environment() | {"corpus_bytes": sizes, "results": results}
-    for r in results:
+    first = next(iter(docs.values()))
+    started = min(doc["session_start"] for doc in docs.values())
+    warnings = sorted({
+        warning
+        for doc in docs.values()
+        for warning in doc.get("environment_warnings", [])
+    })
+    record = environment() | {
+        "date": dt.datetime.fromtimestamp(started, dt.UTC).strftime("%Y-%m-%d"),
+        "config": first["config"],
+        "environment_warnings": warnings,
+        "corpus_bytes": sizes,
+        "results": results,
+        "diagnostics": diagnostics,
+    }
+    for r in results + diagnostics:
         r["mb_s"] = sizes[r["corpus"]] * 1e3 / r.get("median_ns", r["mean_ns"])
     order = {
         (bench, corpus): i

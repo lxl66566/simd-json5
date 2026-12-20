@@ -24,10 +24,11 @@ fn corpus(name: &str) -> String {
     fs::read_to_string(path.as_path()).expect("corpus file must exist; see benches/data")
 }
 
-/// sonic-rs needs AVX2 on x86_64.
+/// sonic-rs SIMD kernels need AVX2 and PCLMULQDQ on x86_64; skip its rows
+/// on hosts without them instead of measuring the scalar fallback.
 #[cfg(target_arch = "x86_64")]
 fn sonic_available() -> bool {
-    std::arch::is_x86_feature_detected!("avx2")
+    std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("pclmulqdq")
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -88,13 +89,14 @@ fn main() {
             ));
 
             // simd-json mutates its input, so each execution receives a fresh
-            // copy; the clone is inside the measured routine.
+            // copy; the clone is inside the measured routine. The borrowed
+            // DOM keeps the input zero-copy like simd-json5's Value.
             registry = registry.bench(grouped(
                 bench_with_setup_mut(
                     &id("parse", name, "simd-json"),
                     move || bytes.to_vec(),
                     |mut data: Vec<u8>| {
-                        black_box(simd_json::to_owned_value(data.as_mut_slice()).unwrap());
+                        black_box(simd_json::to_borrowed_value(data.as_mut_slice()).unwrap());
                     },
                 ),
                 "parse",
