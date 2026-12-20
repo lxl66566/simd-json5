@@ -37,6 +37,26 @@ fn object_keys_match_serde_json() {
             to_string_pretty(&value),
             serde_json::to_string_pretty(&expected).unwrap()
         );
+
+        // A dirty key after the first entry goes through the combined
+        // separator-plus-key path.
+        let value = Value::Object(
+            [
+                (Str::Static("head"), Value::I64(0)),
+                (Str::Dynamic(key.to_owned()), Value::I64(1)),
+            ]
+            .into_iter()
+            .collect::<Map<'_>>(),
+        );
+        let mut expected = serde_json::Map::new();
+        expected.insert("head".into(), serde_json::Value::from(0));
+        expected.insert(key.to_owned(), serde_json::Value::from(1));
+        let expected = serde_json::Value::Object(expected);
+        assert_eq!(to_string(&value), serde_json::to_string(&expected).unwrap());
+        assert_eq!(
+            to_string_pretty(&value),
+            serde_json::to_string_pretty(&expected).unwrap()
+        );
     }
     for long in ["x".repeat(70), "é".repeat(40)] {
         let value = Value::Object(
@@ -49,6 +69,51 @@ fn object_keys_match_serde_json() {
         let expected = serde_json::Value::Object(expected);
         assert_eq!(to_string(&value), serde_json::to_string(&expected).unwrap());
     }
+}
+
+/// Container values inside compact objects open in the slack reserved by the
+/// preceding key write; clean keys, dirty keys (short and long), the first
+/// entry and later entries, and the streaming `Display` fallback must all
+/// produce the same bytes as serde_json.
+#[test]
+fn object_containers_after_keys_match_serde_json() {
+    let long_dirty: String = format!("{}quote{}", "k".repeat(300), "\"");
+    let value = Value::Object(
+        [
+            (Str::Static("first"), Value::Array(vec![])),
+            (
+                Str::Static("a\"b"),
+                object([("empty", Value::Array(vec![]))]),
+            ),
+            (
+                Str::Static("ctrl\u{1}"),
+                Value::Array(vec![
+                    Value::I64(1),
+                    Value::F64(1.5),
+                    Value::Array(vec![Value::Null]),
+                    object([("deep", Value::Bool(false))]),
+                    Value::Str(Str::Static("tail")),
+                ]),
+            ),
+            (
+                Str::Dynamic(long_dirty),
+                object([
+                    ("inner", Value::Array(vec![Value::I64(2), Value::I64(3)])),
+                    ("end", Value::Null),
+                ]),
+            ),
+        ]
+        .into_iter()
+        .collect::<Map<'_>>(),
+    );
+    let expected = serde_json::to_string(&to_serde(&value)).unwrap();
+    assert_eq!(to_string(&value), expected);
+    assert_eq!(String::from_utf8(to_vec(&value)).unwrap(), expected);
+    assert_eq!(
+        to_string_pretty(&value),
+        serde_json::to_string_pretty(&to_serde(&value)).unwrap()
+    );
+    assert_eq!(format!("{value}"), expected);
 }
 
 #[test]
@@ -82,6 +147,13 @@ fn non_finite_literals() {
         ])),
         r#"{"nan":NaN,"inf":Infinity,"ninf":-Infinity}"#
     );
+    let floats = Value::Array(vec![
+        Value::F64(f64::NAN),
+        Value::F64(f64::INFINITY),
+        Value::F64(f64::NEG_INFINITY),
+        Value::F64(1.5),
+    ]);
+    assert_eq!(to_string(&floats), "[NaN,Infinity,-Infinity,1.5]");
 }
 
 #[test]

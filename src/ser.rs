@@ -125,6 +125,30 @@ trait Sink {
 
     fn extend(&mut self, bytes: &[u8]);
 
+    /// Write `sep` followed by `bytes`. Sinks with a cursor fuse both into
+    /// one reserved write; the default keeps the two-step behavior.
+    #[inline]
+    fn extend_separated(&mut self, sep: u8, bytes: &[u8]) {
+        self.push(sep);
+        self.extend(bytes);
+    }
+
+    /// Write `sep` followed by a single byte. Sinks with a cursor fuse both
+    /// into one reserved write; the default keeps the two-step behavior.
+    #[inline]
+    fn push_separated(&mut self, sep: u8, byte: u8) {
+        self.push(sep);
+        self.push(byte);
+    }
+
+    /// Write a single byte into the slack reserved by the immediately
+    /// preceding [`Sink::write_key`] or [`Sink::write_key_separated`] call.
+    /// Sinks without reserved slack keep the checked `push` behavior.
+    #[inline]
+    fn push_after_key(&mut self, byte: u8) {
+        self.push(byte);
+    }
+
     /// Write `bytes` as a quoted, escaped string. Returns `false` when the
     /// sink cannot write directly; the caller then appends through `push` and
     /// `extend`.
@@ -133,11 +157,27 @@ trait Sink {
         false
     }
 
+    /// Write `sep` followed by `bytes` as a quoted, escaped string. Returns
+    /// `false` when the sink cannot write directly; the caller then writes
+    /// `sep` and the string separately.
+    fn write_string_separated(&mut self, sep: u8, bytes: &[u8]) -> bool {
+        let _ = (sep, bytes);
+        false
+    }
+
     /// Write an object key as a quoted, escaped string followed by the compact
     /// `:` separator. Returns `false` when the sink cannot write directly; the
     /// caller then writes the key and separator separately.
     fn write_key(&mut self, bytes: &[u8]) -> bool {
         let _ = bytes;
+        false
+    }
+
+    /// Write `sep` followed by an object key and its `:` separator. Returns
+    /// `false` when the sink cannot write directly; the caller then writes
+    /// `sep`, the key and the separator separately.
+    fn write_key_separated(&mut self, sep: u8, bytes: &[u8]) -> bool {
+        let _ = (sep, bytes);
         false
     }
 }
@@ -215,6 +255,9 @@ impl VecSink {
         // SAFETY: `buf[..start]` is initialized.
         unsafe { self.buf.set_len(start) };
         write_escaped_append(&mut self.buf, bytes);
+        // Keep two bytes of slack (the colon and a following container
+        // opener) so `push_after_key` stays sound after the overflow fallback.
+        self.buf.reserve(2);
         self.reload_cursor();
     }
 
@@ -254,10 +297,10 @@ impl VecSink {
             if moved && prefix != 0 {
                 copy_bytes(p.add(1), &bytes[..prefix]);
             }
-            // The scan stopped at a dirty suffix: shorter than one SWAR
-            // word, escape it directly instead of re-testing a padded word.
+            // The scan stopped at a dirty suffix: short suffixes escape
+            // faster byte-wise than through the SWAR pre-scan.
             let start = p.add(1 + prefix);
-            let w = if len - prefix < 8 {
+            let w = if len - prefix < 32 {
                 let mut w = start;
                 for &b in &bytes[prefix..] {
                     w = escape_byte(w, b);
@@ -297,6 +340,83 @@ impl VecSink {
         }
     }
 
+    #[inline]
+    fn extend_separated(&mut self, sep: u8, bytes: &[u8]) {
+        let len = bytes.len() + 1;
+        if self.remaining() < len {
+            self.grow(len);
+        }
+        // SAFETY: the check above guarantees room for the separator and
+        // `bytes.len()` bytes, and `bytes` cannot overlap the allocation.
+        unsafe {
+            *self.ptr = sep;
+            copy_bytes(self.ptr.add(1), bytes);
+            self.ptr = self.ptr.add(len);
+        }
+    }
+
+    #[inline]
+    fn push_separated(&mut self, sep: u8, byte: u8) {
+        if self.remaining() < 2 {
+            self.grow(2);
+        }
+        // SAFETY: the check above guarantees room for both bytes.
+        unsafe {
+            *self.ptr = sep;
+            *self.ptr.add(1) = byte;
+            self.ptr = self.ptr.add(2);
+        }
+    }
+
+    #[inline(always)]
+    fn push_after_key(&mut self, byte: u8) {
+        // SAFETY: `write_key` / `write_key_separated` reserved `len + 10`
+        // (`len + 11` with a leading separator) bytes and advanced by at most
+        // `len + 4`, and the dirty path leaves the same slack; at least 7
+        // bytes remain for this opening byte.
+        unsafe {
+            *self.ptr = byte;
+            self.ptr = self.ptr.add(1);
+        }
+    }
+
+    /// Write a quoted, possibly escaped string at the cursor. The caller must
+    /// have reserved at least `bytes.len() + 9` free bytes.
+    #[inline(always)]
+    fn write_string_reserved(&mut self, bytes: &[u8]) {
+        let len = bytes.len();
+        // SAFETY: the caller reserved room for the clean write and the dirty
+        // helper overwrites from the cursor onwards.
+        let prefix = unsafe { try_copy_clean(self.ptr, bytes, self.clean) };
+        if prefix == CLEAN_STRING {
+            // SAFETY: `try_copy_clean` initialized the quoted string.
+            self.ptr = unsafe { self.ptr.add(len + 2) };
+            return;
+        }
+        self.write_dirty(bytes, prefix);
+    }
+
+    /// Write an object key and its `:` separator at the cursor. The caller
+    /// must have reserved at least `bytes.len() + 10` free bytes.
+    #[inline(always)]
+    fn write_key_reserved(&mut self, bytes: &[u8]) {
+        let len = bytes.len();
+        // SAFETY: the caller reserved room for the clean write below; the
+        // dirty helper overwrites from the cursor and the pushed `:` follows it.
+        let prefix = unsafe { try_copy_clean(self.ptr, bytes, self.clean) };
+        if prefix == CLEAN_STRING {
+            // SAFETY: `try_copy_clean` initialized the quoted key, and the
+            // reserved byte after it holds the separator.
+            unsafe {
+                *self.ptr.add(len + 2) = b':';
+                self.ptr = self.ptr.add(len + 3);
+            }
+            return;
+        }
+        self.write_dirty(bytes, prefix);
+        self.push(b':');
+    }
+
     fn into_vec(mut self) -> Vec<u8> {
         let base = self.buf.as_mut_ptr();
         // SAFETY: every byte up to `ptr` was written by the cursor.
@@ -318,25 +438,47 @@ impl Sink for VecSink {
         Self::extend(self, bytes);
     }
 
+    #[inline]
+    fn extend_separated(&mut self, sep: u8, bytes: &[u8]) {
+        Self::extend_separated(self, sep, bytes);
+    }
+
+    #[inline]
+    fn push_separated(&mut self, sep: u8, byte: u8) {
+        Self::push_separated(self, sep, byte);
+    }
+
+    #[inline]
+    fn push_after_key(&mut self, byte: u8) {
+        Self::push_after_key(self, byte);
+    }
+
     #[inline(always)]
     fn write_string(&mut self, bytes: &[u8]) -> bool {
-        let len = bytes.len();
         // Quote, clean form and the padded tail word the short-string scan
         // may store after the quote.
-        let need = len + 9;
+        let need = bytes.len() + 9;
         if self.remaining() < need {
             self.grow(need);
         }
-        // SAFETY: the check above made room for that write and `try_copy_clean`
-        // stays inside it; on failure the cursor is unchanged and the dirty
-        // path resumes after the clean prefix it left in spare capacity.
-        let prefix = unsafe { try_copy_clean(self.ptr, bytes, self.clean) };
-        if prefix == CLEAN_STRING {
-            // SAFETY: `try_copy_clean` initialized the quoted string.
-            self.ptr = unsafe { self.ptr.add(len + 2) };
-            return true;
+        self.write_string_reserved(bytes);
+        true
+    }
+
+    #[inline(always)]
+    fn write_string_separated(&mut self, sep: u8, bytes: &[u8]) -> bool {
+        // `sep` plus the quoted string and its padded tail word.
+        let need = bytes.len() + 10;
+        if self.remaining() < need {
+            self.grow(need);
         }
-        self.write_dirty(bytes, prefix);
+        // SAFETY: the check above guarantees room for the separator followed
+        // by the reserved string write.
+        unsafe {
+            *self.ptr = sep;
+            self.ptr = self.ptr.add(1);
+        }
+        self.write_string_reserved(bytes);
         true
     }
 
@@ -348,20 +490,26 @@ impl Sink for VecSink {
         if self.remaining() < need {
             self.grow(need);
         }
-        // SAFETY: the check above made room for the clean write below; the
-        // dirty helper overwrites from the cursor and the pushed `:` follows it.
-        let prefix = unsafe { try_copy_clean(self.ptr, bytes, self.clean) };
-        if prefix == CLEAN_STRING {
-            // SAFETY: `try_copy_clean` initialized the quoted key, and the
-            // reserved byte after it holds the separator.
-            unsafe {
-                *self.ptr.add(len + 2) = b':';
-                self.ptr = self.ptr.add(len + 3);
-            }
-            return true;
+        Self::write_key_reserved(self, bytes);
+        true
+    }
+
+    #[inline(always)]
+    fn write_key_separated(&mut self, sep: u8, bytes: &[u8]) -> bool {
+        let len = bytes.len();
+        // `sep` in front of the clean key, closing quote and `:` plus one
+        // padded tail word.
+        let need = len + 11;
+        if self.remaining() < need {
+            self.grow(need);
         }
-        self.write_dirty(bytes, prefix);
-        self.push(b':');
+        // SAFETY: the check above reserves the separator byte and the slack
+        // `write_key_reserved` and the dirty fallback rely on.
+        unsafe {
+            *self.ptr = sep;
+            self.ptr = self.ptr.add(1);
+        }
+        Self::write_key_reserved(self, bytes);
         true
     }
 }
@@ -374,6 +522,11 @@ impl Sink for Vec<u8> {
     }
 
     fn extend(&mut self, bytes: &[u8]) {
+        Vec::extend_from_slice(self, bytes);
+    }
+
+    fn extend_separated(&mut self, sep: u8, bytes: &[u8]) {
+        Vec::push(self, sep);
         Vec::extend_from_slice(self, bytes);
     }
 }
@@ -393,13 +546,38 @@ impl<S: Sink + ?Sized> Sink for &mut S {
     }
 
     #[inline]
+    fn extend_separated(&mut self, sep: u8, bytes: &[u8]) {
+        (**self).extend_separated(sep, bytes);
+    }
+
+    #[inline]
+    fn push_separated(&mut self, sep: u8, byte: u8) {
+        (**self).push_separated(sep, byte);
+    }
+
+    #[inline]
+    fn push_after_key(&mut self, byte: u8) {
+        (**self).push_after_key(byte);
+    }
+
+    #[inline]
     fn write_string(&mut self, bytes: &[u8]) -> bool {
         (**self).write_string(bytes)
     }
 
     #[inline]
+    fn write_string_separated(&mut self, sep: u8, bytes: &[u8]) -> bool {
+        (**self).write_string_separated(sep, bytes)
+    }
+
+    #[inline]
     fn write_key(&mut self, bytes: &[u8]) -> bool {
         (**self).write_key(bytes)
+    }
+
+    #[inline]
+    fn write_key_separated(&mut self, sep: u8, bytes: &[u8]) -> bool {
+        (**self).write_key_separated(sep, bytes)
     }
 }
 
@@ -432,13 +610,19 @@ impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
             },
             Value::F64(n) => self.write_f64(*n),
             Value::Str(s) => self.write_escaped(s.as_str()),
-            Value::Array(items) => self.write_array(items),
-            Value::Object(members) => self.write_object(members),
+            Value::Array(items) => {
+                self.out.push(b'[');
+                self.write_array_items(items);
+            },
+            Value::Object(members) => {
+                self.out.push(b'{');
+                self.write_object_items(members);
+            },
         }
     }
 
-    fn write_array(&mut self, items: &[Value<'_>]) {
-        self.out.push(b'[');
+    /// Write an array's items between the already-written brackets.
+    fn write_array_items(&mut self, items: &[Value<'_>]) {
         if PRETTY {
             let mut first = true;
             for item in items {
@@ -450,18 +634,93 @@ impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
         } else {
             let mut iter = items.iter();
             if let Some(first) = iter.next() {
-                self.write_value(first);
-                for item in iter {
-                    self.out.push(b',');
-                    self.write_value(item);
+                if let Value::F64(n) = first {
+                    self.write_f64(*n);
+                    for item in iter {
+                        if let Value::F64(n) = item {
+                            self.write_f64_separated(*n, b',');
+                        } else {
+                            self.out.push(b',');
+                            self.write_value_outlined(item);
+                        }
+                    }
+                } else {
+                    self.write_value(first);
+                    for item in iter {
+                        if let Value::Array(sub) = item {
+                            self.out.push_separated(b',', b'[');
+                            self.write_array_items(sub);
+                        } else if let Value::Object(members) = item {
+                            self.out.push_separated(b',', b'{');
+                            self.write_object_items(members);
+                        } else {
+                            match item {
+                                Value::Null => self.out.extend_separated(b',', b"null"),
+                                Value::Bool(true) => self.out.extend_separated(b',', b"true"),
+                                Value::Bool(false) => self.out.extend_separated(b',', b"false"),
+                                Value::I64(n) => {
+                                    let mut buffer = itoa::Buffer::new();
+                                    self.out
+                                        .extend_separated(b',', buffer.format(*n).as_bytes());
+                                },
+                                Value::U64(n) => {
+                                    let mut buffer = itoa::Buffer::new();
+                                    self.out
+                                        .extend_separated(b',', buffer.format(*n).as_bytes());
+                                },
+                                Value::F64(n) => self.write_f64_separated(*n, b','),
+                                Value::Str(s) => {
+                                    self.write_escaped_separated(s.as_str(), b',');
+                                },
+                                Value::Array(_) | Value::Object(_) => unreachable!(),
+                            }
+                        }
+                    }
                 }
             }
             self.out.push(b']');
         }
     }
 
-    fn write_object(&mut self, members: &Map<'_>) {
-        self.out.push(b'{');
+    /// Out-of-line [`write_value`] for the rare non-float element of an
+    /// array that starts with a float; keeps the fast loop small.
+    #[inline(never)]
+    fn write_value_outlined(&mut self, value: &Value<'_>) {
+        self.write_value(value);
+    }
+
+    /// [`write_value`] for a compact object value right after its key write:
+    /// container openers go into the slack the key reserved for the `:`
+    /// separator.
+    #[inline(always)]
+    fn write_object_value(&mut self, value: &Value<'_>) {
+        match value {
+            Value::Null => self.out.extend(b"null"),
+            Value::Bool(true) => self.out.extend(b"true"),
+            Value::Bool(false) => self.out.extend(b"false"),
+            Value::I64(n) => {
+                let mut buffer = itoa::Buffer::new();
+                self.out.extend(buffer.format(*n).as_bytes());
+            },
+            Value::U64(n) => {
+                let mut buffer = itoa::Buffer::new();
+                self.out.extend(buffer.format(*n).as_bytes());
+            },
+            Value::F64(n) => self.write_f64(*n),
+            Value::Str(s) => self.write_escaped(s.as_str()),
+            Value::Array(items) => {
+                self.out.push_after_key(b'[');
+                self.write_array_items(items);
+            },
+            Value::Object(members) => {
+                self.out.push_after_key(b'{');
+                self.write_object_items(members);
+            },
+        }
+    }
+
+    /// Write an object's entries between the already-written braces.
+    fn write_object_items(&mut self, members: &Map<'_>) {
         if PRETTY {
             let mut first = true;
             for (key, item) in members {
@@ -475,18 +734,22 @@ impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
         } else {
             let mut iter = members.iter();
             if let Some((key, item)) = iter.next() {
-                if !self.out.write_key(key.as_str().as_bytes()) {
+                if self.out.write_key(key.as_str().as_bytes()) {
+                    self.write_object_value(item);
+                } else {
                     self.write_escaped(key.as_str());
                     self.out.push(b':');
+                    self.write_value(item);
                 }
-                self.write_value(item);
                 for (key, item) in iter {
-                    self.out.push(b',');
-                    if !self.out.write_key(key.as_str().as_bytes()) {
+                    if self.out.write_key_separated(b',', key.as_str().as_bytes()) {
+                        self.write_object_value(item);
+                    } else {
+                        self.out.push(b',');
                         self.write_escaped(key.as_str());
                         self.out.push(b':');
+                        self.write_value(item);
                     }
-                    self.write_value(item);
                 }
             }
             self.out.push(b'}');
@@ -587,6 +850,18 @@ impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
         }
     }
 
+    /// [`write_f64`] with a separator byte written together with the number.
+    #[inline(always)]
+    fn write_f64_separated(&mut self, n: f64, sep: u8) {
+        if n.is_finite() {
+            let mut buffer = zmij::Buffer::new();
+            self.out
+                .extend_separated(sep, buffer.format_finite(n).as_bytes());
+        } else {
+            self.write_nonfinite_separated(n, sep);
+        }
+    }
+
     /// JSON5 spellings for NaN and the infinities; kept out of the finite
     /// float path.
     #[cold]
@@ -597,6 +872,17 @@ impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
             self.out.extend(b"-Infinity");
         } else {
             self.out.extend(b"Infinity");
+        }
+    }
+
+    #[cold]
+    fn write_nonfinite_separated(&mut self, n: f64, sep: u8) {
+        if n.is_nan() {
+            self.out.extend_separated(sep, b"NaN");
+        } else if n.is_sign_negative() {
+            self.out.extend_separated(sep, b"-Infinity");
+        } else {
+            self.out.extend_separated(sep, b"Infinity");
         }
     }
 
@@ -631,6 +917,17 @@ impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
             return;
         }
         write_escaped_append(&mut self.out, bytes);
+    }
+
+    /// [`write_escaped`] with a leading separator written in the same reserved
+    /// write as the opening quote. `sep` must be nonzero.
+    #[inline(always)]
+    fn write_escaped_separated(&mut self, s: &str, sep: u8) {
+        if self.out.write_string_separated(sep, s.as_bytes()) {
+            return;
+        }
+        self.out.push(sep);
+        self.write_escaped(s);
     }
 }
 
