@@ -237,14 +237,15 @@ pub(crate) fn build<'a>(bytes: &'a [u8], index: &[u32], spans: &[Span]) -> Resul
                     if matches!(b, b'+' | b'-' | b'.' | b'0'..=b'9') {
                         return Err(syntax("expected identifier or string key", off));
                     }
-                    let end = token_end(bytes, off);
-                    let key = parse_identifier(bytes, off, end)?;
+                    let key = parse_identifier_at(bytes, off)?;
                     *state = ObjState::Colon;
                     *pending_key = Some(key);
                     continue;
                 }
                 check_value_position(&stack, off)?;
-                let v = if let Some(v) = keyword_value(bytes, off) {
+                let v = if number::is_num_start(b) {
+                    number::parse_at(bytes, off)?
+                } else if let Some(v) = keyword_value(bytes, off) {
                     v
                 } else {
                     let end = token_end(bytes, off);
@@ -363,33 +364,68 @@ pub(crate) fn token_value(tok: &[u8], off: usize) -> Result<Value<'static>> {
     }
 }
 
+/// End of the identifier span: the token boundary in `bytes`, or the
+/// precomputed end of a token slice.
+#[derive(Clone, Copy)]
+enum IdentEnd {
+    Token,
+    At(usize),
+}
+
+/// Parse the token starting at `off` as an unquoted object key, scanning to
+/// its token boundary in place.
+pub(crate) fn parse_identifier_at(bytes: &[u8], off: usize) -> Result<Str<'_>> {
+    parse_identifier_bounded(bytes, off, IdentEnd::Token)
+}
+
 /// Parse the bare token `bytes[off..end]` as an unquoted object key. Starts
 /// with `[A-Za-z_$]`, a non-ASCII code point or a `\uXXXX` escape; continues
 /// with identifier bytes, non-ASCII code points and more `\uXXXX` escapes.
 pub(crate) fn parse_identifier(bytes: &[u8], off: usize, end: usize) -> Result<Str<'_>> {
+    parse_identifier_bounded(bytes, off, IdentEnd::At(end))
+}
+
+fn parse_identifier_bounded(bytes: &[u8], off: usize, bound: IdentEnd) -> Result<Str<'_>> {
     // Bytes since the end of the previous escape are appended as one raw
     // segment when the next escape starts, and once more after the loop, so
     // no segment between or after escapes is dropped.
     let mut out: Option<String> = None;
     let mut last = off;
     let mut i = off;
+    let end = match bound {
+        IdentEnd::Token => bytes.len(),
+        IdentEnd::At(end) => end.min(bytes.len()),
+    };
     while i < end {
-        let b = bytes[i];
+        // SAFETY: `i < end <= bytes.len()`, so the read is in bounds.
+        let b = unsafe { *bytes.get_unchecked(i) };
         if b == b'\\' {
             // Only \u escapes are legal in identifiers.
             if bytes.get(i + 1) != Some(&b'u') {
                 return Err(Error::InvalidEscape { offset: i });
             }
             let (c, next) = decode_unicode_escape(bytes, i)?;
-            // `end - off` is a capacity upper bound: a 6-byte escape decodes
-            // to at most 3 UTF-8 bytes (a surrogate pair: 12 to 4).
-            let o = out.get_or_insert_with(|| String::with_capacity(end - off));
+            // The slice length (`At`) is a capacity upper bound: a 6-byte
+            // escape decodes to at most 3 UTF-8 bytes (a surrogate pair:
+            // 12 to 4). An in-place scan has no known end yet; the raw
+            // prefix plus headroom covers typical keys without a regrowth.
+            let capacity = match bound {
+                IdentEnd::At(end) => end - off,
+                IdentEnd::Token => (i - off).max(16),
+            };
+            let o = out.get_or_insert_with(|| String::with_capacity(capacity));
             o.push_str(str_slice(bytes, last, i));
             o.push(c);
             last = next;
             i = next;
         } else if b < 0x80 {
-            if CLASSES[b as usize] & class::IDENT == 0 {
+            let flags = CLASSES[b as usize];
+            if flags & class::IDENT == 0 {
+                // An in-place scan stops at the token boundary; a token slice
+                // ends by contract, so a non-identifier byte is an error.
+                if matches!(bound, IdentEnd::Token) && flags & class::TOKEN == 0 {
+                    break;
+                }
                 return Err(Error::UnexpectedChar { byte: b, offset: i });
             }
             i += 1;
@@ -398,17 +434,20 @@ pub(crate) fn parse_identifier(bytes: &[u8], off: usize, end: usize) -> Result<S
             // Unicode whitespace cannot occur inside a token (stage 1 stops
             // there); reject defensively rather than silently accept.
             if is_unicode_whitespace(cp) {
+                if matches!(bound, IdentEnd::Token) {
+                    break;
+                }
                 return Err(Error::UnexpectedChar { byte: b, offset: i });
             }
             i += len;
         }
     }
     if let Some(o) = out.as_mut() {
-        o.push_str(str_slice(bytes, last, end));
+        o.push_str(str_slice(bytes, last, i));
     }
     Ok(match out {
         Some(o) => Str::Dynamic(o),
-        None => Str::Static(str_slice(bytes, off, end)),
+        None => Str::Static(str_slice(bytes, off, i)),
     })
 }
 
@@ -490,18 +529,15 @@ fn find_interest(bytes: &[u8], from: usize, quote: u8) -> Option<usize> {
         // from_le_bytes pins the word order, so trailing_zeros/8 is the first
         // matching byte regardless of the host endianness.
         let m0 = interest_mask(u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap()), q);
+        if m0 != 0 {
+            return Some(i + (m0.trailing_zeros() / 8) as usize);
+        }
         let m1 = interest_mask(
             u64::from_le_bytes(bytes[i + 8..i + 16].try_into().unwrap()),
             q,
         );
-        if (m0 | m1) != 0 {
-            // First half with a hit, then the first matching byte in it.
-            let (m, k) = if m0 != 0 {
-                (m0, 0)
-            } else {
-                (m1, 8)
-            };
-            return Some(i + k + (m.trailing_zeros() / 8) as usize);
+        if m1 != 0 {
+            return Some(i + 8 + (m1.trailing_zeros() / 8) as usize);
         }
         i += 16;
     }
@@ -627,13 +663,38 @@ fn decode_unicode_escape(bytes: &[u8], esc: usize) -> Result<(char, usize)> {
     }
 }
 
+/// ASCII hex-digit values 0..=15; every other byte carries the invalid mark
+/// bit `0x80`.
+#[allow(clippy::cast_possible_truncation)] // b is the loop index, 0..=255
+const fn build_hex_digits() -> [u8; 256] {
+    let mut t = [0x80_u8; 256];
+    let mut b = 0_usize;
+    while b < 256 {
+        let c = b as u8;
+        t[b] = match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'f' => c - b'a' + 10,
+            b'A'..=b'F' => c - b'A' + 10,
+            _ => 0x80,
+        };
+        b += 1;
+    }
+    t
+}
+
+static HEX_DIGITS: [u8; 256] = build_hex_digits();
+
 /// Four hex digits at `at`, as a u16.
 fn hex4(bytes: &[u8], at: usize) -> Option<u16> {
-    let mut v: u16 = 0;
-    for &b in bytes.get(at..at.checked_add(4)?)? {
-        v = (v << 4) | u16::from(number::hex_val(b)?);
+    let raw: [u8; 4] = bytes.get(at..at.checked_add(4)?)?.try_into().ok()?;
+    let a = HEX_DIGITS[raw[0] as usize];
+    let b = HEX_DIGITS[raw[1] as usize];
+    let c = HEX_DIGITS[raw[2] as usize];
+    let d = HEX_DIGITS[raw[3] as usize];
+    if (a | b | c | d) & 0x80 != 0 {
+        return None;
     }
-    Some(v)
+    Some((u16::from(a) << 12) | (u16::from(b) << 8) | (u16::from(c) << 4) | u16::from(d))
 }
 
 /// UTF-8 slice of `bytes[a..b]`.
@@ -654,7 +715,9 @@ pub(crate) fn str_slice(bytes: &[u8], a: usize, b: usize) -> &str {
 struct Unescape<'a> {
     bytes: &'a [u8],
     start: usize,
-    out: Option<String>,
+    /// UTF-8 bytes of the unescaped body: raw segments come from validated
+    /// input and each escape appends one encoded scalar value.
+    out: Option<Vec<u8>>,
 }
 
 impl<'a> Unescape<'a> {
@@ -668,25 +731,51 @@ impl<'a> Unescape<'a> {
 
     /// Owned buffer, materialized from the raw prefix `..upto` on first use.
     /// The prefix is valid UTF-8 by the parser's input contract (`from_str`
-    /// and `from_slice` validate it), so the conversion is exact. It may
-    /// contain raw LS/PS (legal string content); only raw LF/CR are
-    /// impossible — the scanner stops at those before any escape.
-    fn buf(&mut self, upto: usize) -> &mut String {
-        let (bytes, start) = (self.bytes, self.start);
-        self.out.get_or_insert_with(|| {
-            let prefix = str_slice(bytes, start, upto);
-            // Doubling the prefix covers the next raw segment before a
-            // growth; strings whose prefix is short sit in the allocator's
-            // smallest size class either way, and a prefix-free string still
-            // needs room for its first escapes.
-            let mut s = String::with_capacity((prefix.len() * 2).max(16));
-            s.push_str(prefix);
-            s
-        })
+    /// and `from_slice` validate it), so the copy is exact. It may contain
+    /// raw LS/PS (legal string content); only raw LF/CR are impossible — the
+    /// scanner stops at those before any escape.
+    #[inline]
+    fn buf(&mut self, upto: usize) -> &mut Vec<u8> {
+        if self.out.is_none() {
+            self.materialize(upto);
+        }
+        self.out.as_mut().expect("materialized above")
     }
 
+    #[cold]
+    fn materialize(&mut self, upto: usize) {
+        let prefix = &self.bytes[self.start..upto];
+        // Doubling the prefix plus headroom for a typical tail avoids
+        // regrowing escaped strings whose first escape comes early; the
+        // headroom sits just under the next small allocator chunk size.
+        let mut out = Vec::with_capacity(prefix.len() * 2 + 56);
+        out.extend_from_slice(prefix);
+        self.out = Some(out);
+    }
+
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)] // each UTF-8 byte is masked to 8 bits
     fn push_char(&mut self, upto: usize, c: char) {
-        self.buf(upto).push(c);
+        let code = u32::from(c);
+        let out = self.buf(upto);
+        if code < 0x80 {
+            out.push(code as u8);
+        } else if code < 0x800 {
+            out.extend_from_slice(&[(0xc0 | (code >> 6)) as u8, (0x80 | (code & 0x3f)) as u8]);
+        } else if code < 0x1_0000 {
+            out.extend_from_slice(&[
+                (0xe0 | (code >> 12)) as u8,
+                (0x80 | ((code >> 6) & 0x3f)) as u8,
+                (0x80 | (code & 0x3f)) as u8,
+            ]);
+        } else {
+            out.extend_from_slice(&[
+                (0xf0 | (code >> 18)) as u8,
+                (0x80 | ((code >> 12) & 0x3f)) as u8,
+                (0x80 | ((code >> 6) & 0x3f)) as u8,
+                (0x80 | (code & 0x3f)) as u8,
+            ]);
+        }
     }
 
     /// Materialize the owned buffer without appending anything (used by line
@@ -698,17 +787,22 @@ impl<'a> Unescape<'a> {
     /// Append the raw bytes `[a..b)` once unescaping has started.
     fn push_raw(&mut self, a: usize, b: usize) {
         // Raw segments are only consumed once unescaping has started;
-        // escape-free strings keep the borrowed fast path and never touch a
-        // String here.
+        // escape-free strings keep the borrowed fast path and never touch
+        // the owned buffer here.
         if b > a && self.out.is_some() {
             let bytes = self.bytes;
-            self.buf(a).push_str(str_slice(bytes, a, b));
+            self.buf(a).extend_from_slice(&bytes[a..b]);
         }
     }
 
     fn finish(self, close: usize) -> Str<'a> {
         match self.out {
-            Some(o) => Str::Dynamic(o),
+            Some(out) => {
+                debug_assert!(core::str::from_utf8(&out).is_ok());
+                // SAFETY: raw segments are valid UTF-8 input slices and every
+                // escape appends a valid UTF-8 scalar encoding.
+                Str::Dynamic(unsafe { String::from_utf8_unchecked(out) })
+            },
             None => Str::Static(str_slice(self.bytes, self.start, close)),
         }
     }
