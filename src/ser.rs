@@ -233,6 +233,15 @@ trait Sink {
         let _ = (sep, bytes);
         false
     }
+
+    /// Write an opening container byte followed by an object key and its `:`
+    /// separator. Returns `false` when the sink cannot write directly; the
+    /// caller then writes the opener and the key separately.
+    #[cfg(feature = "serde")]
+    fn write_key_opened(&mut self, open: u8, bytes: &[u8]) -> bool {
+        let _ = (open, bytes);
+        false
+    }
 }
 
 /// Owned byte buffer written through a cursor into the allocation's spare
@@ -679,6 +688,15 @@ impl VecSink {
         }
     }
 
+    /// Write an opening container byte followed by an object key and its `:`
+    /// separator at the cursor. The caller must have reserved at least
+    /// `bytes.len() + 11` free bytes.
+    #[cfg(feature = "serde")]
+    #[inline(always)]
+    fn write_key_opened_reserved(&mut self, open: u8, bytes: &[u8]) {
+        self.write_key_separated_reserved(open, bytes);
+    }
+
     fn into_vec(mut self) -> Vec<u8> {
         let base = self.buf.as_mut_ptr();
         // SAFETY: every byte up to `ptr` was written by the cursor.
@@ -795,6 +813,20 @@ impl Sink for VecSink {
         self.write_key_separated_reserved(sep, bytes);
         true
     }
+
+    #[cfg(feature = "serde")]
+    #[inline(always)]
+    fn write_key_opened(&mut self, open: u8, bytes: &[u8]) -> bool {
+        let len = bytes.len();
+        // `open` in front of the clean key, closing quote and `:` plus one
+        // padded tail word.
+        let need = len + 11;
+        if self.remaining() < need {
+            self.grow(need);
+        }
+        Self::write_key_opened_reserved(self, open, bytes);
+        true
+    }
 }
 
 /// Minimal sink for the overflow fallback of [`VecSink::write_dirty_append`],
@@ -894,6 +926,12 @@ impl<S: Sink + ?Sized> Sink for &mut S {
     #[inline]
     fn write_key_separated(&mut self, sep: u8, bytes: &[u8]) -> bool {
         (**self).write_key_separated(sep, bytes)
+    }
+
+    #[cfg(feature = "serde")]
+    #[inline]
+    fn write_key_opened(&mut self, open: u8, bytes: &[u8]) -> bool {
+        (**self).write_key_opened(open, bytes)
     }
 }
 
@@ -1141,6 +1179,17 @@ impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
         }
         self.write_escaped(key);
         self.write_key_value_separator();
+    }
+
+    /// Write an opening container byte followed by an object key and its
+    /// separator, fusing both into one reserved write on the compact path.
+    #[cfg(feature = "serde")]
+    fn write_key_opened_with_separator(&mut self, open: u8, key: &str) {
+        if !PRETTY && self.out.write_key_opened(open, key.as_bytes()) {
+            return;
+        }
+        self.out.push(open);
+        self.write_key_with_separator(key);
     }
 
     /// Open an externally tagged variant wrapper: `{"name":` in compact mode,
@@ -2371,7 +2420,9 @@ pub(crate) mod serde_impls {
         }
 
         fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap> {
-            self.writer.out.push(b'{');
+            if PRETTY {
+                self.writer.out.push(b'{');
+            }
             Ok(self.map_compound(false))
         }
 
@@ -2380,7 +2431,9 @@ pub(crate) mod serde_impls {
             _name: &'static str,
             _len: usize,
         ) -> Result<Self::SerializeStruct> {
-            self.writer.out.push(b'{');
+            if PRETTY {
+                self.writer.out.push(b'{');
+            }
             Ok(self.map_compound(false))
         }
 
@@ -2393,7 +2446,9 @@ pub(crate) mod serde_impls {
             _len: usize,
         ) -> Result<Self::SerializeStructVariant> {
             self.writer.begin_variant(variant);
-            self.writer.out.push(b'{');
+            if PRETTY {
+                self.writer.out.push(b'{');
+            }
             Ok(self.map_compound(true))
         }
     }
@@ -2559,9 +2614,10 @@ pub(crate) mod serde_impls {
         where
             T: ?Sized + Serialize,
         {
-            self.begin_entry()?;
+            let first = self.begin_entry()?;
             key.serialize(KeySerializer {
                 writer: self.writer,
+                opened: !PRETTY && first,
             })?;
             self.state = MapState::KeyWritten;
             Ok(())
@@ -2588,9 +2644,10 @@ pub(crate) mod serde_impls {
             K: ?Sized + Serialize,
             V: ?Sized + Serialize,
         {
-            self.begin_entry()?;
+            let first = self.begin_entry()?;
             key.serialize(KeySerializer {
                 writer: self.writer,
+                opened: !PRETTY && first,
             })?;
             value.serialize(Serializer {
                 writer: self.writer,
@@ -2612,8 +2669,12 @@ pub(crate) mod serde_impls {
         where
             T: ?Sized + Serialize,
         {
-            self.begin_entry()?;
-            self.writer.write_key_with_separator(key);
+            let first = self.begin_entry()?;
+            if !PRETTY && first {
+                self.writer.write_key_opened_with_separator(b'{', key);
+            } else {
+                self.writer.write_key_with_separator(key);
+            }
             value.serialize(Serializer {
                 writer: self.writer,
             })?;
@@ -2647,14 +2708,15 @@ pub(crate) mod serde_impls {
         /// the indent level, later entries get a comma. A key written while
         /// the previous key still awaits its value breaks the alternation and
         /// is rejected.
-        fn begin_entry(&mut self) -> Result<()> {
+        fn begin_entry(&mut self) -> Result<bool> {
             match self.state {
                 MapState::KeyWritten => Err(Error::custom(
                     "serialize_key called twice before serialize_value",
                 )),
                 state => {
-                    self.writer.before_item(matches!(state, MapState::First));
-                    Ok(())
+                    let first = matches!(state, MapState::First);
+                    self.writer.before_item(first);
+                    Ok(first)
                 },
             }
         }
@@ -2668,8 +2730,14 @@ pub(crate) mod serde_impls {
                     Err(Error::custom("map ended with a key missing its value"))
                 },
                 state => {
-                    self.writer
-                        .after_items(matches!(state, MapState::First), b'}');
+                    if PRETTY {
+                        self.writer
+                            .after_items(matches!(state, MapState::First), b'}');
+                    } else if matches!(state, MapState::First) {
+                        self.writer.out.push_separated(b'{', b'}');
+                    } else {
+                        self.writer.out.push(b'}');
+                    }
                     self.close_variant();
                     Ok(())
                 },
@@ -2691,6 +2759,7 @@ pub(crate) mod serde_impls {
     /// like the other non-strings.
     struct KeySerializer<'w, const PRETTY: bool> {
         writer: &'w mut Writer<VecSink, PRETTY>,
+        opened: bool,
     }
 
     fn unsupported_key<T>() -> Result<T> {
@@ -2704,6 +2773,16 @@ pub(crate) mod serde_impls {
                 unsupported_key()
             })*
         };
+    }
+
+    impl<const PRETTY: bool> KeySerializer<'_, PRETTY> {
+        fn write_key(self, key: &str) {
+            if self.opened {
+                self.writer.write_key_opened_with_separator(b'{', key);
+            } else {
+                self.writer.write_key_with_separator(key);
+            }
+        }
     }
 
     impl<const PRETTY: bool> serde::Serializer for KeySerializer<'_, PRETTY> {
@@ -2735,14 +2814,13 @@ pub(crate) mod serde_impls {
         );
 
         fn serialize_str(self, v: &str) -> Result<()> {
-            self.writer.write_key_with_separator(v);
+            self.write_key(v);
             Ok(())
         }
 
         fn serialize_char(self, v: char) -> Result<()> {
             let mut buffer = [0; 4];
-            self.writer
-                .write_key_with_separator(v.encode_utf8(&mut buffer));
+            self.write_key(v.encode_utf8(&mut buffer));
             Ok(())
         }
 
@@ -2753,7 +2831,7 @@ pub(crate) mod serde_impls {
             _index: u32,
             variant: &'static str,
         ) -> Result<()> {
-            self.writer.write_key_with_separator(variant);
+            self.write_key(variant);
             Ok(())
         }
 
