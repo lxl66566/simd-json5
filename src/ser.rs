@@ -22,7 +22,13 @@
 
 use core::ptr;
 
-use fearless_simd::{Level, Simd, dispatch, prelude::*, u8x16};
+#[cfg(target_arch = "aarch64")]
+use fearless_simd::Neon;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use fearless_simd::WasmSimd128;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+use fearless_simd::{Avx2, Avx512, Sse2, Sse4_2};
+use fearless_simd::{Level, Simd, prelude::*, u8x16};
 
 use crate::value::{MAX_DEPTH, Map, Value};
 
@@ -98,110 +104,230 @@ trait Sink {
     }
 }
 
-impl Sink for Vec<u8> {
+/// Owned byte buffer written through a cursor into the allocation's spare
+/// capacity. Per-token writes advance the cursor without reloading the `Vec`
+/// length; the length is committed only when the buffer grows or is extracted.
+struct VecSink {
+    buf: Vec<u8>,
+    /// Next write position inside `buf`'s allocation.
+    ptr: *mut u8,
+    /// One past the end of `buf`'s allocation.
+    end: *mut u8,
+    /// Clean-string kernel selected once for the current CPU.
+    clean: CleanFn,
+}
+
+impl VecSink {
+    fn new(capacity: usize, clean: CleanFn) -> Self {
+        let mut buf = Vec::with_capacity(capacity);
+        let ptr: *mut u8 = buf.as_mut_ptr();
+        // SAFETY: `ptr` is the allocation start and `capacity` stays in bounds.
+        let end = unsafe { ptr.add(buf.capacity()) };
+        Self {
+            buf,
+            ptr,
+            end,
+            clean,
+        }
+    }
+
+    #[inline]
+    fn remaining(&self) -> usize {
+        self.end.addr() - self.ptr.addr()
+    }
+
+    /// Sync the written prefix into `buf.len()` and grow the allocation.
+    #[cold]
+    fn grow(&mut self, additional: usize) {
+        let base = self.buf.as_mut_ptr();
+        // SAFETY: `ptr` lies inside the allocation and every byte before it
+        // was written by the cursor.
+        let written = self.ptr.addr() - base.addr();
+        // SAFETY: `buf[..written]` is initialized.
+        unsafe { self.buf.set_len(written) };
+        self.buf.reserve(additional);
+        let base = self.buf.as_mut_ptr();
+        // SAFETY: `written` bytes were preserved and `capacity` is the new end.
+        unsafe {
+            self.ptr = base.add(written);
+            self.end = base.add(self.buf.capacity());
+        }
+    }
+
+    /// Reload the cursor and end pointers after a `Vec` operation moved them.
+    #[cold]
+    fn reload_cursor(&mut self) {
+        let base = self.buf.as_mut_ptr();
+        let len = self.buf.len();
+        // SAFETY: `[..len]` is initialized and `capacity` bounds the end.
+        unsafe {
+            self.ptr = base.add(len);
+            self.end = base.add(self.buf.capacity());
+        }
+    }
+
+    /// Commit the cursor as the `Vec` length and reload it after an append
+    /// through the `Vec` API.
+    #[cold]
+    fn write_dirty_append(&mut self, bytes: &[u8]) {
+        let base = self.buf.as_mut_ptr();
+        // SAFETY: `ptr` lies inside the allocation and every byte before it
+        // was written by the cursor.
+        let start = self.ptr.addr() - base.addr();
+        // SAFETY: `buf[..start]` is initialized.
+        unsafe { self.buf.set_len(start) };
+        write_escaped_append(&mut self.buf, bytes);
+        self.reload_cursor();
+    }
+
+    /// Escape a dirty string into the cursor's spare capacity. The opening
+    /// quote and `prefix` clean bytes were already speculatively written at
+    /// the cursor by `try_copy_clean`.
+    #[cold]
+    fn write_dirty(&mut self, bytes: &[u8], prefix: usize) {
+        let len = bytes.len();
+        let need = if len <= ESCAPE_DIRECT_MAX {
+            prefix + (len - prefix) * 6 + 2
+        } else {
+            // Long dirty strings size the exact remaining output. A string
+            // whose escaped length would overflow falls back to the append
+            // path.
+            let Some(need) = escaped_len(&bytes[prefix..]).and_then(|n| n.checked_add(prefix))
+            else {
+                self.write_dirty_append(bytes);
+                return;
+            };
+            need
+        };
+        let mut moved = false;
+        if self.remaining() < need {
+            self.grow(need);
+            moved = true;
+        }
+        // SAFETY: the cursor has room for the worst-case `need` bytes. When
+        // growth moved the allocation the speculative quote and prefix are
+        // written again; otherwise they are already in place.
+        unsafe {
+            let p = self.ptr;
+            *p = b'"';
+            if moved && prefix != 0 {
+                copy_bytes(p.add(1), &bytes[..prefix]);
+            }
+            let w = escape_tail(p.add(1 + prefix), bytes, prefix);
+            *w = b'"';
+            self.ptr = p.add(w.add(1).addr() - p.addr());
+        }
+    }
+
     #[inline]
     fn push(&mut self, byte: u8) {
-        Vec::push(self, byte);
+        if self.ptr == self.end {
+            self.grow(1);
+        }
+        // SAFETY: `ptr` has room for one byte after the check above.
+        unsafe {
+            *self.ptr = byte;
+            self.ptr = self.ptr.add(1);
+        }
     }
 
     #[inline]
     fn extend(&mut self, bytes: &[u8]) {
-        let len = self.len();
-        self.reserve(bytes.len());
-        // SAFETY: `reserve` made room for `bytes.len()` more bytes at `len`,
-        // and `bytes` cannot overlap the Vec's allocation.
-        unsafe {
-            copy_bytes(self.as_mut_ptr().add(len), bytes);
-            self.set_len(len + bytes.len());
+        let len = bytes.len();
+        if self.remaining() < len {
+            self.grow(len);
         }
+        // SAFETY: the check above guarantees room for `bytes.len()` bytes,
+        // and `bytes` cannot overlap the buffer's allocation.
+        unsafe {
+            copy_bytes(self.ptr, bytes);
+            self.ptr = self.ptr.add(len);
+        }
+    }
+
+    fn into_vec(mut self) -> Vec<u8> {
+        let base = self.buf.as_mut_ptr();
+        // SAFETY: every byte up to `ptr` was written by the cursor.
+        let len = self.ptr.addr() - base.addr();
+        // SAFETY: `buf[..len]` is initialized.
+        unsafe { self.buf.set_len(len) };
+        self.buf
+    }
+}
+
+impl Sink for VecSink {
+    #[inline]
+    fn push(&mut self, byte: u8) {
+        Self::push(self, byte);
+    }
+
+    #[inline]
+    fn extend(&mut self, bytes: &[u8]) {
+        Self::extend(self, bytes);
     }
 
     #[inline(always)]
     fn write_string(&mut self, bytes: &[u8]) -> bool {
-        let start = self.len();
         let len = bytes.len();
         // The clean form plus one padded tail word: `try_copy_clean` writes up
-        // to `len + 8` bytes from `start`.
-        self.reserve(len + 8);
-        // SAFETY: `reserve` made room for that write and `try_copy_clean`
-        // stays inside it; on failure `self.len()` is unchanged and the dirty
+        // to `len + 8` bytes from the cursor.
+        let need = len + 8;
+        if self.remaining() < need {
+            self.grow(need);
+        }
+        // SAFETY: the check above made room for that write and `try_copy_clean`
+        // stays inside it; on failure the cursor is unchanged and the dirty
         // path resumes after the clean prefix it left in spare capacity.
-        let prefix = unsafe { try_copy_clean(self.as_mut_ptr().add(start), bytes) };
+        let prefix = unsafe { try_copy_clean(self.ptr, bytes, self.clean) };
         if prefix == CLEAN_STRING {
             // SAFETY: `try_copy_clean` initialized the quoted string.
-            unsafe { self.set_len(start + len + 2) };
+            self.ptr = unsafe { self.ptr.add(len + 2) };
             return true;
         }
-        write_dirty_string_into(self, start, bytes, prefix);
+        self.write_dirty(bytes, prefix);
         true
     }
 
     #[inline(always)]
     fn write_key(&mut self, bytes: &[u8]) -> bool {
-        let start = self.len();
         let len = bytes.len();
         // Clean key, closing quote and `:` plus one padded tail word.
-        self.reserve(len + 9);
-        // SAFETY: `reserve` made room for the clean write below; the dirty
-        // helper overwrites from `start` and the pushed `:` follows it.
-        let prefix = unsafe { try_copy_clean(self.as_mut_ptr().add(start), bytes) };
+        let need = len + 9;
+        if self.remaining() < need {
+            self.grow(need);
+        }
+        // SAFETY: the check above made room for the clean write below; the
+        // dirty helper overwrites from the cursor and the pushed `:` follows it.
+        let prefix = unsafe { try_copy_clean(self.ptr, bytes, self.clean) };
         if prefix == CLEAN_STRING {
             // SAFETY: `try_copy_clean` initialized the quoted key, and the
             // reserved byte after it holds the separator.
             unsafe {
-                *self.as_mut_ptr().add(start + len + 2) = b':';
-                self.set_len(start + len + 3);
+                *self.ptr.add(len + 2) = b':';
+                self.ptr = self.ptr.add(len + 3);
             }
             return true;
         }
-        write_dirty_string_into(self, start, bytes, prefix);
-        Vec::push(self, b':');
+        self.write_dirty(bytes, prefix);
+        self.push(b':');
         true
+    }
+}
+
+/// Minimal sink for the overflow fallback of [`VecSink::write_dirty_append`],
+/// which already holds a committed `Vec`.
+impl Sink for Vec<u8> {
+    fn push(&mut self, byte: u8) {
+        Vec::push(self, byte);
+    }
+
+    fn extend(&mut self, bytes: &[u8]) {
+        Vec::extend_from_slice(self, bytes);
     }
 }
 
 /// Return value of the clean string scan when no byte needs escaping.
 const CLEAN_STRING: usize = usize::MAX;
-
-/// Escape a dirty string into `out` at `start` (its length before the clean
-/// attempt) and commit the result. The opening quote and `prefix` clean bytes
-/// are already in spare capacity at `start`.
-fn write_dirty_string_into(out: &mut Vec<u8>, start: usize, bytes: &[u8], prefix: usize) {
-    let len = bytes.len();
-    // Short dirty strings write in one pass into worst-case reserved capacity,
-    // skipping the exact-size scan.
-    let need = if len <= ESCAPE_DIRECT_MAX {
-        let rest = len - prefix;
-        prefix + rest * 6 + 2
-    } else {
-        // Long dirty strings size the exact remaining output. A string whose
-        // output length would overflow `usize` falls back to the append path.
-        if let Some(need) = escaped_len(&bytes[prefix..]).and_then(|n| n.checked_add(prefix)) {
-            need
-        } else {
-            write_escaped_append(out, bytes);
-            return;
-        }
-    };
-    let old_ptr = out.as_mut_ptr();
-    out.reserve(need);
-    // SAFETY: `reserve` made room for `need` bytes at `start`. A reallocation
-    // only preserves `out.len()` bytes, so the speculative quote and prefix
-    // are written again when the buffer moved; then `escape_tail` plus the
-    // closing quote produce the rest.
-    unsafe {
-        let p = out.as_mut_ptr().add(start);
-        *p = b'"';
-        if out.as_ptr() != old_ptr && prefix != 0 {
-            copy_bytes(p.add(1), &bytes[..prefix]);
-        }
-        let mut w = p.add(1 + prefix);
-        w = escape_tail(w, bytes, prefix);
-        *w = b'"';
-        let written = w.add(1).addr() - p.addr();
-        out.set_len(start + written);
-    }
-}
 
 impl<S: Sink + ?Sized> Sink for &mut S {
     #[inline]
@@ -232,12 +358,13 @@ impl<S: Sink + ?Sized> Sink for &mut S {
 /// [`crate::MAX_DEPTH`], so parser-produced values cannot overflow the stack;
 /// hand-built values deeper than that are the caller's responsibility (the
 /// same holds for `Drop` and `PartialEq` on the DOM).
-struct Writer<W: Sink = Vec<u8>, const PRETTY: bool = false> {
+struct Writer<W: Sink = VecSink, const PRETTY: bool = false> {
     out: W,
     indent: usize,
 }
 
 impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
+    #[inline(always)]
     fn write_value(&mut self, value: &Value<'_>) {
         match value {
             Value::Null => self.out.extend(b"null"),
@@ -398,6 +525,7 @@ impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
 
     /// Non-finite floats use the JSON5 literals; zmij only sees finite values
     /// because it would emit `NaN`/`inf` otherwise.
+    #[inline(always)]
     fn write_f64(&mut self, n: f64) {
         if n.is_finite() {
             let mut buffer = zmij::Buffer::new();
@@ -426,6 +554,7 @@ impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
     /// diverging from serde_json. Non-finite values keep the f64 literal
     /// handling.
     #[cfg_attr(not(feature = "serde"), allow(dead_code))]
+    #[inline]
     fn write_f32(&mut self, n: f32) {
         if n.is_finite() {
             let mut buffer = zmij::Buffer::new();
@@ -435,6 +564,7 @@ impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
         }
     }
 
+    #[inline(always)]
     fn write_escaped(&mut self, s: &str) {
         let bytes = s.as_bytes();
         if self.out.write_string(bytes) {
@@ -462,14 +592,14 @@ impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
 ///
 /// `dst` must have room for `bytes.len() + 8` bytes.
 #[inline(always)]
-unsafe fn try_copy_clean(dst: *mut u8, bytes: &[u8]) -> usize {
+unsafe fn try_copy_clean(dst: *mut u8, bytes: &[u8], simd_clean: CleanFn) -> usize {
     // SAFETY: the caller reserves room for every store below.
     unsafe {
         let len = bytes.len();
         *dst = b'"';
         let out = dst.add(1);
         let clean = if len >= SIMD_CLEAN_MIN {
-            copy_clean_from_16(out, bytes)
+            simd_clean(out, bytes)
         } else {
             copy_clean_swar(out, bytes)
         };
@@ -484,15 +614,81 @@ unsafe fn try_copy_clean(dst: *mut u8, bytes: &[u8]) -> usize {
 /// amortize the per-call feature dispatch.
 const SIMD_CLEAN_MIN: usize = 16;
 
-/// Copy `bytes` into `out` when it needs no escaping, using the best SIMD
-/// level for strings long enough to amortize dispatch.
-fn copy_clean_from_16(out: *mut u8, bytes: &[u8]) -> usize {
-    let level = Level::new();
-    if level.is_fallback() {
-        // SAFETY: same contract as the SIMD kernel.
-        return unsafe { copy_clean_swar(out, bytes) };
+/// Type-erased clean-string kernel selected once per serialization.
+type CleanFn = unsafe fn(*mut u8, &[u8]) -> usize;
+
+/// Define a target-feature clean kernel together with a token-free entry
+/// point whose address can be selected ahead of time.
+macro_rules! define_clean_kernel {
+    ($kernel:ident, $erased:ident, $token:ident) => {
+        fearless_simd::kernel! {
+            #[inline]
+            fn $kernel(token: $token, out: *mut u8, bytes: &[u8]) -> usize {
+                // SAFETY: the caller upholds `copy_clean_simd`'s bounds.
+                unsafe { copy_clean_simd(token, out, bytes) }
+            }
+        }
+
+        /// Wrapper dropping the proof token so callers dispatch once per
+        /// serialization instead of per string.
+        ///
+        /// # Safety
+        ///
+        /// `out` must have room for `bytes.len()` bytes and must not overlap
+        /// `bytes`.
+        #[inline(always)]
+        unsafe fn $erased(out: *mut u8, bytes: &[u8]) -> usize {
+            // SAFETY: `select_clean_kernel` returns this wrapper only when the
+            // runtime level proves the token's feature set is available.
+            unsafe { $kernel($token::assume_supported(), out, bytes) }
+        }
+    };
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+define_clean_kernel!(copy_clean_avx512, copy_clean_avx512_erased, Avx512);
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+define_clean_kernel!(copy_clean_avx2, copy_clean_avx2_erased, Avx2);
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+define_clean_kernel!(copy_clean_sse4_2, copy_clean_sse4_2_erased, Sse4_2);
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+define_clean_kernel!(copy_clean_sse2, copy_clean_sse2_erased, Sse2);
+#[cfg(target_arch = "aarch64")]
+define_clean_kernel!(copy_clean_neon, copy_clean_neon_erased, Neon);
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+define_clean_kernel!(copy_clean_wasm, copy_clean_wasm_erased, WasmSimd128);
+
+/// Select the clean-string kernel for the current CPU once per serialization.
+fn select_clean_kernel(level: Level) -> CleanFn {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if level.as_avx512().is_some() {
+            return copy_clean_avx512_erased;
+        }
+        if level.as_avx2().is_some() {
+            return copy_clean_avx2_erased;
+        }
+        if level.as_sse4_2().is_some() {
+            return copy_clean_sse4_2_erased;
+        }
+        if level.as_sse2().is_some() {
+            return copy_clean_sse2_erased;
+        }
     }
-    dispatch!(level, simd => unsafe { copy_clean_simd(simd, out, bytes) })
+    #[cfg(target_arch = "aarch64")]
+    {
+        if level.as_neon().is_some() {
+            return copy_clean_neon_erased;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        if level.as_wasm_simd128().is_some() {
+            return copy_clean_wasm_erased;
+        }
+    }
+    let _ = level;
+    copy_clean_swar
 }
 
 /// SIMD clean scan and copy over native-width chunks, then 16-byte chunks and
@@ -1035,11 +1231,11 @@ fn write_bytes_with<const PRETTY: bool>(value: &Value<'_>) -> Vec<u8> {
         // serde_json's `to_vec` starts at 128 as well: covers small documents
         // outright; a full-size hint is not available here (the DOM does not
         // remember its source size), so larger outputs keep growing by doubling.
-        out: Vec::with_capacity(128),
+        out: VecSink::new(128, select_clean_kernel(Level::new())),
         indent: 0,
     };
     writer.write_value(value);
-    writer.out
+    writer.out.into_vec()
 }
 
 /// Turn serialization output into a `String`: the shared tail of the text
@@ -1098,7 +1294,7 @@ pub(crate) mod serde_impls {
         ser::{self, Error as _, Impossible},
     };
 
-    use super::Writer;
+    use super::{VecSink, Writer};
     use crate::{
         Error, Result,
         value::{Str, Value},
@@ -1128,21 +1324,21 @@ pub(crate) mod serde_impls {
     where
         T: ?Sized + Serialize,
     {
-        let mut writer = Writer::<Vec<u8>, PRETTY> {
+        let mut writer = Writer::<VecSink, PRETTY> {
             // Same starting capacity as `write_bytes` / serde_json's `to_vec`.
-            out: Vec::with_capacity(128),
+            out: VecSink::new(128, super::select_clean_kernel(super::Level::new())),
             indent: 0,
         };
         value.serialize(Serializer {
             writer: &mut writer,
         })?;
-        Ok(writer.out)
+        Ok(writer.out.into_vec())
     }
 
     /// The serde serializer. Errors abort the whole serialization; partial
     /// output is discarded together with the writer.
     pub(crate) struct Serializer<'w, const PRETTY: bool> {
-        writer: &'w mut Writer<Vec<u8>, PRETTY>,
+        writer: &'w mut Writer<VecSink, PRETTY>,
     }
 
     macro_rules! forward_int {
@@ -1372,7 +1568,7 @@ pub(crate) mod serde_impls {
     /// Array-like containers: sequences, tuples, tuple structs and (with
     /// `variant`) externally tagged tuple variants.
     pub(crate) struct SeqCompound<'w, const PRETTY: bool> {
-        writer: &'w mut Writer<Vec<u8>, PRETTY>,
+        writer: &'w mut Writer<VecSink, PRETTY>,
         first: bool,
         variant: bool,
     }
@@ -1474,7 +1670,7 @@ pub(crate) mod serde_impls {
     /// Object-like containers: maps, structs and (with `variant`) externally
     /// tagged struct variants.
     pub(crate) struct MapCompound<'w, const PRETTY: bool> {
-        writer: &'w mut Writer<Vec<u8>, PRETTY>,
+        writer: &'w mut Writer<VecSink, PRETTY>,
         state: MapState,
         variant: bool,
     }
@@ -1618,7 +1814,7 @@ pub(crate) mod serde_impls {
     /// inner value; `None` has no JSON5 key representation and is rejected
     /// like the other non-strings.
     struct KeySerializer<'w, const PRETTY: bool> {
-        writer: &'w mut Writer<Vec<u8>, PRETTY>,
+        writer: &'w mut Writer<VecSink, PRETTY>,
     }
 
     fn unsupported_key<T>() -> Result<T> {
