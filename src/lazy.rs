@@ -381,6 +381,21 @@ const fn swar_zero(w: u64, c: u8) -> u64 {
     x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
 }
 
+/// Hit mask for a line-comment word: bytes `<= 0x0D` (LF and CR included)
+/// and `0xE2` (the first byte of U+2028/U+2029). High-bit words are checked
+/// for `0xE2`; ASCII words skip the byte-equality test.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn line_comment_hits(w: u64) -> u64 {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let low = w.wrapping_sub(0x0e0e_0e0e_0e0e_0e0e) & !w & HI;
+    if w & HI == 0 {
+        low
+    } else {
+        low | swar_zero(w, 0xe2)
+    }
+}
+
 /// Offset of the closing quote of a clean quoted string opening at `open`,
 /// or `usize::MAX` when its content has an escape or raw control byte
 /// (`0x00..=0x0D`) before the quote: those strings need the full stage-2
@@ -506,7 +521,8 @@ fn range_eq_key(bytes: &[u8], start: usize, end: usize, key: &str) -> bool {
 #[allow(clippy::inline_always)]
 #[inline(always)]
 fn line_comment_end(bytes: &[u8], at: usize) -> Option<usize> {
-    let b = bytes[at];
+    // SAFETY: callers pass a hit offset located inside `bytes`.
+    let b = unsafe { *bytes.get_unchecked(at) };
     if b == b'\n' || b == b'\r' {
         return Some(at + 1);
     }
@@ -522,10 +538,10 @@ fn line_comment_end(bytes: &[u8], at: usize) -> Option<usize> {
 /// Position just past the comment whose `/` is at `slash`, matching
 /// [`skip_comment`]'s grammar and errors. Comments are short in typical
 /// documents, so the word-at-a-time scan avoids the per-call dispatch and
-/// setup of `memchr`; kept out of line so the rarely taken comment arm does
-/// not bloat the walk's hot loop.
-#[inline(never)]
-fn skip_comment_fast(bytes: &[u8], slash: usize) -> Result<usize> {
+/// setup of `memchr`.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn skip_comment_words(bytes: &[u8], slash: usize) -> Result<usize> {
     match bytes.get(slash + 1) {
         Some(b'/') => {
             let mut i = slash + 2;
@@ -536,8 +552,7 @@ fn skip_comment_fast(bytes: &[u8], slash: usize) -> Result<usize> {
                 // Lanes `<= 0x0D` cover LF and CR; the lowest flagged byte
                 // is always a real one. Only `0xE2` can start the U+2028 /
                 // U+2029 sequences.
-                let low = w0.wrapping_sub(0x0e0e_0e0e_0e0e_0e0e) & !w0 & 0x8080_8080_8080_8080;
-                let hits = low | swar_zero(w0, 0xe2);
+                let hits = line_comment_hits(w0);
                 if hits != 0 {
                     let at = i + (hits.trailing_zeros() as usize) / 8;
                     if let Some(end) = line_comment_end(bytes, at) {
@@ -550,8 +565,7 @@ fn skip_comment_fast(bytes: &[u8], slash: usize) -> Result<usize> {
                 let w1 = u64::from_le(unsafe {
                     bytes.as_ptr().add(i + 8).cast::<u64>().read_unaligned()
                 });
-                let low = w1.wrapping_sub(0x0e0e_0e0e_0e0e_0e0e) & !w1 & 0x8080_8080_8080_8080;
-                let hits = low | swar_zero(w1, 0xe2);
+                let hits = line_comment_hits(w1);
                 if hits != 0 {
                     let at = i + 8 + (hits.trailing_zeros() as usize) / 8;
                     if let Some(end) = line_comment_end(bytes, at) {
@@ -566,8 +580,7 @@ fn skip_comment_fast(bytes: &[u8], slash: usize) -> Result<usize> {
                 // SAFETY: the loop condition keeps the 8-byte load in bounds.
                 let w =
                     u64::from_le(unsafe { bytes.as_ptr().add(i).cast::<u64>().read_unaligned() });
-                let low = w.wrapping_sub(0x0e0e_0e0e_0e0e_0e0e) & !w & 0x8080_8080_8080_8080;
-                let hits = low | swar_zero(w, 0xe2);
+                let hits = line_comment_hits(w);
                 if hits != 0 {
                     let at = i + (hits.trailing_zeros() as usize) / 8;
                     if let Some(end) = line_comment_end(bytes, at) {
@@ -639,6 +652,14 @@ fn skip_comment_fast(bytes: &[u8], slash: usize) -> Result<usize> {
         // A lone `/` at end of input, or one that introduces nothing.
         _ => skip_comment(bytes, slash),
     }
+}
+
+/// Out-of-line entry used by the separator walk, whose hot loop stays
+/// compact without the comment scanner inlined; container extent scans call
+/// [`skip_comment_words`] directly.
+#[inline(never)]
+fn skip_comment_fast(bytes: &[u8], slash: usize) -> Result<usize> {
+    skip_comment_words(bytes, slash)
 }
 
 /// First decision byte and its offset at or after `from`: ASCII whitespace,
@@ -1080,7 +1101,7 @@ fn value_end_impl<S: Simd>(
                                 continue 'scan;
                             } else {
                                 // Validated input only uses `/` to open a comment.
-                                i = skip_comment_fast(bytes, at)?;
+                                i = skip_comment_words(bytes, at)?;
                                 continue 'scan;
                             }
                         }
@@ -1106,7 +1127,7 @@ fn value_end_impl<S: Simd>(
                     i = string_end_simd(simd, bytes, at, b)?;
                 } else {
                     // Validated input only uses `/` to open a comment.
-                    i = skip_comment_fast(bytes, at)?;
+                    i = skip_comment_words(bytes, at)?;
                 }
             }
         },
@@ -1464,9 +1485,15 @@ fn object_member_impl<S: Simd>(
             found = Some((value_i, vend));
         }
         // Validated by the walk: `,` continues, `}` (possibly after a
-        // trailing comma) ends the member list.
-        let Some((next_b, next_i)) = skip_seps_next_simd(simd, bytes, vend)? else {
-            break;
+        // trailing comma) ends the member list. A directly following
+        // separator skips the separator scan.
+        let (next_b, next_i) = match bytes.get(vend) {
+            Some(&b',') => (b',', vend),
+            Some(&b'}') => break,
+            _ => match skip_seps_next_simd(simd, bytes, vend)? {
+                Some(entry) => entry,
+                None => break,
+            },
         };
         match next_b {
             b',' => entry = skip_seps_next_simd(simd, bytes, next_i + 1)?,
