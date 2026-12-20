@@ -55,16 +55,17 @@ fn syntax(message: &str, offset: usize) -> Error {
 /// Build a DOM from the structural `index` and the clean-string `spans` of
 /// stage 1 over `bytes`.
 ///
-/// Containers deliberately grow from empty: pre-sizing them from the
-/// [`super::container_counts`] hints was tried in five variants (exact
-/// hints, min-filtered, power-of-two-rounded, threshold-gated, pooled
-/// table) and each one benched DOM citm_catalog 22-27% slower than the
-/// grow path when measured right after another document in the same
-/// process (first-in-process the same builds won 5-15%), while the serde
-/// path using the identical hints and table never showed the effect. The
-/// DOM walk's hot loop is much tighter than the serde machinery; whatever
-/// the microarchitectural interaction is, pre-allocation from hints does
-/// not survive it, so this loop stays allocation-hint-free.
+/// Arrays grow from empty and no container is sized from the
+/// [`super::container_counts`] hints: pre-sizing from those hints was tried
+/// in five variants (exact hints, min-filtered, power-of-two-rounded,
+/// threshold-gated, pooled table) and each one benched DOM citm_catalog
+/// 22-27% slower than the grow path when measured right after another
+/// document in the same process (first-in-process the same builds won
+/// 5-15%), while the serde path using the identical hints and table never
+/// showed the effect. Objects instead start from a fixed capacity of 8:
+/// that covers typical objects without a table resize while the entries
+/// allocation stays in the allocator's small-chunk fast path, whereas
+/// larger fixed capacities (14) regressed citm_catalog and json5.
 pub(crate) fn build<'a>(bytes: &'a [u8], index: &[u32], spans: &[Span]) -> Result<Value<'a>> {
     let mut root: Option<Value<'a>> = None;
     // Typical documents nest shallower than this; one upfront allocation
@@ -104,7 +105,7 @@ pub(crate) fn build<'a>(bytes: &'a [u8], index: &[u32], spans: &[Span]) -> Resul
                     }
                 } else {
                     Frame::Object {
-                        map: Map::new(),
+                        map: Map::with_capacity(8),
                         state: ObjState::KeyOrClose,
                         pending_key: None,
                     }
@@ -672,8 +673,16 @@ impl<'a> Unescape<'a> {
     /// impossible — the scanner stops at those before any escape.
     fn buf(&mut self, upto: usize) -> &mut String {
         let (bytes, start) = (self.bytes, self.start);
-        self.out
-            .get_or_insert_with(|| str_slice(bytes, start, upto).to_owned())
+        self.out.get_or_insert_with(|| {
+            let prefix = str_slice(bytes, start, upto);
+            // Doubling the prefix covers the next raw segment before a
+            // growth; strings whose prefix is short sit in the allocator's
+            // smallest size class either way, and a prefix-free string still
+            // needs room for its first escapes.
+            let mut s = String::with_capacity((prefix.len() * 2).max(16));
+            s.push_str(prefix);
+            s
+        })
     }
 
     fn push_char(&mut self, upto: usize, c: char) {
