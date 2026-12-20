@@ -21,7 +21,11 @@
 
 use core::cmp::Ordering;
 
-use crate::{Error, Result, value::Value};
+use crate::{
+    Error, Result,
+    parser::stage1::{CLASSES, class, decode_seq, is_unicode_whitespace},
+    value::Value,
+};
 
 /// Numeric value of a hex digit, 0..=15 (shared with `\xHH` / `\uHHHH`
 /// escapes).
@@ -79,25 +83,77 @@ pub(crate) fn is_num_start(b: u8) -> bool {
 /// by stage 1; `offset` is its first byte position in the input, used for
 /// errors.
 pub(crate) fn parse_num(token: &[u8], offset: usize) -> Result<Num> {
-    let (neg, rest) = match token.first() {
-        Some(&b'+') => (false, &token[1..]),
-        Some(&b'-') => (true, &token[1..]),
-        _ => (false, token),
+    let (num, used) = parse_num_prefix(token, offset)?;
+    if used != token.len() {
+        return Err(invalid_number(offset));
+    }
+    Ok(num)
+}
+
+/// DOM entry for the token starting at `offset` in `bytes`: parses the
+/// number prefix and stops at the token boundary, so callers skip a separate
+/// token-end scan.
+pub(crate) fn parse_at(bytes: &[u8], offset: usize) -> Result<Value<'static>> {
+    Ok(value_from_num(
+        parse_num_prefix(&bytes[offset..], offset)?.0,
+    ))
+}
+
+/// Parse a number from the start of `s` (a token slice or the remaining
+/// document), returning the value and the number's byte length. A following
+/// token byte makes the number invalid; a separator or the end of `s` ends
+/// it.
+fn parse_num_prefix(s: &[u8], offset: usize) -> Result<(Num, usize)> {
+    let (neg, rest_start) = match s.first() {
+        Some(&b'+') => (false, 1),
+        Some(&b'-') => (true, 1),
+        _ => (false, 0),
     };
-    if rest == b"Infinity" {
-        return Ok(Num::F64(if neg {
-            f64::NEG_INFINITY
-        } else {
-            f64::INFINITY
-        }));
+    let rest = &s[rest_start..];
+    match rest.first() {
+        Some(&b'I') if rest.starts_with(b"Infinity") && !token_continues(rest, 8) => {
+            let n = Num::F64(if neg {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            });
+            return Ok((n, rest_start + 8));
+        },
+        Some(&b'N') if rest.starts_with(b"NaN") && !token_continues(rest, 3) => {
+            return Ok((Num::F64(f64::NAN), rest_start + 3));
+        },
+        Some(&b'0') if matches!(rest.get(1), Some(&(b'x' | b'X'))) => {
+            let (num, used) = parse_hex(rest, 2, neg, offset)?;
+            return Ok((num, rest_start + used));
+        },
+        _ => {},
     }
-    if rest == b"NaN" {
-        return Ok(Num::F64(f64::NAN));
+    let (num, used) = parse_decimal(rest, neg, offset)?;
+    Ok((num, rest_start + used))
+}
+
+/// Whether the byte at `at` continues a bare token, matching the stop rule
+/// of [`super::stage1::token_end`].
+fn token_continues(bytes: &[u8], at: usize) -> bool {
+    let Some(&b) = bytes.get(at) else {
+        return false;
+    };
+    if b < 0x80 {
+        CLASSES[b as usize] & class::TOKEN != 0
+    } else {
+        match decode_seq(bytes, at) {
+            Some((cp, _)) => !is_unicode_whitespace(cp),
+            None => false,
+        }
     }
-    if matches!(rest.first(), Some(&b'0') if matches!(rest.get(1), Some(&(b'x' | b'X')))) {
-        return parse_hex(&rest[2..], neg, offset);
+}
+
+fn value_from_num(num: Num) -> Value<'static> {
+    match num {
+        Num::I64(i) => Value::I64(i),
+        Num::U64(u) => Value::U64(u),
+        Num::F64(f) => Value::F64(f),
     }
-    parse_decimal(rest, neg, offset)
 }
 
 /// 2^127, the i128 negation boundary (the 128-bit counterpart of parse_hex's
@@ -195,11 +251,7 @@ fn f32_value(token: &[u8], f64_value: f64) -> f32 {
 
 /// DOM entry: the grammar in [`parse_num`] mapped onto [`Value`] variants.
 pub(crate) fn parse(token: &[u8], offset: usize) -> Result<Value<'static>> {
-    Ok(match parse_num(token, offset)? {
-        Num::I64(i) => Value::I64(i),
-        Num::U64(u) => Value::U64(u),
-        Num::F64(f) => Value::F64(f),
-    })
+    Ok(value_from_num(parse_num(token, offset)?))
 }
 
 /// `Error::InvalidNumber` constructor. Cold: keeps the error paths out of
@@ -209,26 +261,26 @@ fn invalid_number(offset: usize) -> Error {
     Error::InvalidNumber { offset }
 }
 
-/// Hexadecimal integer: `0x` has already been consumed.
+/// Hexadecimal integer: `s[..start]` is the `0x` prefix and `s[start..]`
+/// continues with the hex digits. Returns the value and the byte length of
+/// the literal.
 #[allow(
     clippy::cast_precision_loss, // u128 -> f64 widening is the documented overflow path
     clippy::cast_possible_truncation, // in-range by the adjacent bound checks
     clippy::cast_possible_wrap // acc <= 2^63, so `as i64` only "wraps" 2^63 to i64::MIN
 )]
-fn parse_hex(digits: &[u8], neg: bool, offset: usize) -> Result<Num> {
+fn parse_hex(s: &[u8], start: usize, neg: bool, offset: usize) -> Result<(Num, usize)> {
     const TWO_POW_63: u128 = 1 << 63;
     const U64_MAX: u128 = u64::MAX as u128;
-    if digits.is_empty() {
-        return Err(invalid_number(offset));
-    }
+    let mut i = start;
     let mut acc: u128 = 0;
     // Past u128 range the value keeps accumulating in f64; beyond 2^128 the
     // stepwise rounding may differ from a correctly rounded conversion by an
     // ULP. Inputs with more than 32 hex digits are out of scope.
     let mut wide: Option<f64> = None;
-    for &d in digits {
+    while let Some(&d) = s.get(i) {
         let Some(v) = hex_val(d) else {
-            return Err(invalid_number(offset));
+            break;
         };
         if let Some(a) = acc
             .checked_mul(16)
@@ -239,28 +291,32 @@ fn parse_hex(digits: &[u8], neg: bool, offset: usize) -> Result<Num> {
             let f = wide.get_or_insert(acc as f64);
             *f = *f * 16.0 + f64::from(v);
         }
+        i += 1;
     }
-    if let Some(f) = wide {
-        return Ok(Num::F64(if neg {
+    // No digits at all, or a non-hex token byte after the digit run, is an
+    // invalid literal; a separator ends it.
+    if i == start || token_continues(s, i) {
+        return Err(invalid_number(offset));
+    }
+    let num = if let Some(f) = wide {
+        Num::F64(if neg {
             -f
         } else {
             f
-        }));
-    }
-    if neg {
+        })
+    } else if neg {
         if acc <= TWO_POW_63 {
             // acc == 2^63 wraps to i64::MIN, whose negation is itself.
-            return Ok(Num::I64((acc as i64).wrapping_neg()));
+            Num::I64((acc as i64).wrapping_neg())
+        } else {
+            Num::F64(-(acc as f64))
         }
     } else if acc <= U64_MAX {
-        return Ok(Num::U64(acc as u64));
-    }
-    let f = acc as f64;
-    Ok(Num::F64(if neg {
-        -f
+        Num::U64(acc as u64)
     } else {
-        f
-    }))
+        Num::F64(acc as f64)
+    };
+    Ok((num, i))
 }
 
 /// 10^n for the SWAR digit batches, indexed by the batch digit count 1..=8.
@@ -322,8 +378,9 @@ fn parse_eight_digits(word: u64) -> u32 {
 
 /// Unsigned decimal per ECMAScript 5.1, sign already stripped. One
 /// validating pass that also accumulates the significant digits; the frac/exp
-/// layout is read off the stop positions afterwards.
-fn parse_decimal(s: &[u8], neg: bool, offset: usize) -> Result<Num> {
+/// layout is read off the stop positions afterwards. Returns the value and
+/// the byte length of the literal.
+fn parse_decimal(s: &[u8], neg: bool, offset: usize) -> Result<(Num, usize)> {
     // Integer part: consume and accumulate in one pass. SWAR batches of
     // eight digits while at least eight bytes remain, a byte-wise tail for
     // the final stretch. A partial batch (count < 8) hit a non-digit byte,
@@ -377,8 +434,12 @@ fn parse_decimal(s: &[u8], neg: bool, offset: usize) -> Result<Num> {
         // budget the batch multiply-add needs no overflow check; past the
         // budget the digits are only counted and `overflow` sends the value
         // to the slow path.
-        let mut budget = 19_usize.saturating_sub(int_digits);
-        let mut fast = !overflow && int_digits <= 19;
+        let mut budget: isize = if !overflow && int_digits <= 19 {
+            // In range: the fast state implies int_digits <= 19.
+            (19 - int_digits).cast_signed()
+        } else {
+            -1
+        };
         let mut hit_non_digit = false;
         while i + 8 <= s.len() {
             let word = u64::from_le_bytes(s[i..i + 8].try_into().unwrap());
@@ -387,11 +448,11 @@ fn parse_decimal(s: &[u8], neg: bool, offset: usize) -> Result<Num> {
                 hit_non_digit = true;
                 break;
             }
-            if fast && count <= budget {
+            if count.cast_signed() <= budget {
                 acc = acc * POW10[count] + v;
-                budget -= count;
+                budget -= count.cast_signed();
             } else {
-                fast = false;
+                budget = -1;
             }
             i += count;
             if count < 8 {
@@ -407,12 +468,12 @@ fn parse_decimal(s: &[u8], neg: bool, offset: usize) -> Result<Num> {
             // accumulate. A non-digit in the remainder falls through to the
             // byte-wise tail.
             let remaining = s.len() - i;
-            if remaining > 0 && fast && s.len() >= 8 && remaining <= budget {
+            if remaining > 0 && s.len() >= 8 && remaining.cast_signed() <= budget {
                 let window = u64::from_le_bytes(s[s.len() - 8..].try_into().unwrap());
                 let (v, count) = leading_digits(window >> ((8 - remaining) * 8));
                 if count == remaining {
                     acc = acc * POW10[remaining] + v;
-                    budget -= remaining;
+                    budget -= remaining.cast_signed();
                     i = s.len();
                 }
             }
@@ -422,16 +483,16 @@ fn parse_decimal(s: &[u8], neg: bool, offset: usize) -> Result<Num> {
                     i += 1;
                 }
                 let count = i - start;
-                if fast && count <= budget {
+                if count.cast_signed() <= budget {
                     for &b in &s[start..i] {
                         acc = acc * 10 + u64::from(b - b'0');
                     }
                 } else {
-                    fast = false;
+                    budget = -1;
                 }
             }
         }
-        if !fast {
+        if budget < 0 {
             overflow = true;
         }
         frac_digits = i - from;
@@ -470,7 +531,7 @@ fn parse_decimal(s: &[u8], neg: bool, offset: usize) -> Result<Num> {
         had_exp = true;
     }
     // The token is a maximal run, so any residue (`1a`, `1.2.3`) is invalid.
-    if i != s.len() {
+    if token_continues(s, i) {
         return Err(invalid_number(offset));
     }
     if had_dot || had_exp {
@@ -488,7 +549,7 @@ fn parse_decimal(s: &[u8], neg: bool, offset: usize) -> Result<Num> {
             if acc <= MAX_SIGNIFICANT_FAST {
                 // `acc as f64` is exact, so the single multiply or divide
                 // rounds the exact decimal value correctly.
-                return Ok(Num::F64(signed(neg, pow10_fast(acc, dec_exp))));
+                return Ok((Num::F64(signed(neg, pow10_fast(acc, dec_exp))), i));
             }
             // Above 2^53 the `u64 -> f64` conversion may round before the
             // multiply or divide, so the result is verified exactly against
@@ -496,33 +557,36 @@ fn parse_decimal(s: &[u8], neg: bool, offset: usize) -> Result<Num> {
             // handles the rare near-midpoint cases.
             let exp = i32::try_from(dec_exp).expect("dec_exp in [-22, 22]");
             if let Some(q) = round_verified(acc, exp) {
-                return Ok(Num::F64(signed(neg, q)));
+                return Ok((Num::F64(signed(neg, q)), i));
             }
         }
         // Fraction layout facts (leading-dot and dot position) come
         // straight from the validation pass; no second scan for the dot.
         let elided_frac = had_dot && frac_digits == 0;
-        return Ok(Num::F64(signed(
-            neg,
-            float_value(s, int_digits, elided_frac, offset)?,
-        )));
+        return Ok((
+            Num::F64(signed(
+                neg,
+                float_value(&s[..i], int_digits, elided_frac, offset)?,
+            )),
+            i,
+        ));
     }
     // Pure integer: keep the integer variant while the magnitude fits.
     if overflow {
-        let f = lib_parse(s, offset)?;
-        return Ok(Num::F64(signed(neg, f)));
+        let f = lib_parse(&s[..i], offset)?;
+        return Ok((Num::F64(signed(neg, f)), i));
     }
     if !neg {
-        return Ok(Num::U64(acc));
+        return Ok((Num::U64(acc), i));
     }
     // -(acc) fits i64 iff acc <= 2^63; acc == 2^63 wraps to i64::MIN, whose
     // negation is itself.
     #[allow(clippy::cast_possible_wrap)]
     if acc <= (i64::MAX as u64) + 1 {
-        return Ok(Num::I64((acc as i64).wrapping_neg()));
+        return Ok((Num::I64((acc as i64).wrapping_neg()), i));
     }
-    let f = lib_parse(s, offset)?;
-    Ok(Num::F64(signed(neg, f)))
+    let f = lib_parse(&s[..i], offset)?;
+    Ok((Num::F64(signed(neg, f)), i))
 }
 
 fn signed(neg: bool, f: f64) -> f64 {
@@ -559,6 +623,30 @@ fn pow10_fast(significant: u64, exp: i64) -> f64 {
         d / POW10_F64[idx]
     }
 }
+
+/// Powers of ten 10^0..=10^19 as u64; 10^19 < u64::MAX.
+static POW10_U64: [u64; 20] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+    100_000_000_000,
+    1_000_000_000_000,
+    10_000_000_000_000,
+    100_000_000_000_000,
+    1_000_000_000_000_000,
+    10_000_000_000_000_000,
+    100_000_000_000_000_000,
+    1_000_000_000_000_000_000,
+    10_000_000_000_000_000_000,
+];
 
 /// Powers of ten 10^0..=10^22 as u128; exact in f64 for every entry.
 static POW10_U128: [u128; 23] = [
@@ -635,19 +723,38 @@ fn round_verified(significant: u64, exp: i32) -> Option<f64> {
     // - exp < 0: significant * 2^shift vs 10^-exp * (2 * mantissa -+ 1);
     // - exp >= 0: significant * 10^exp * 2^shift vs 2 * mantissa -+ 1 (fallback if that product
     //   outgrows u128).
-    let scale_u128 = POW10_U128[magnitude as usize];
-    let (lhs, unit) = if exp >= 0 {
-        (u128::from(significant).checked_mul(scale_u128)?, 1_u128)
+    let (lhs, unit, base) = if exp >= 0 {
+        let scale_u128 = POW10_U128[magnitude as usize];
+        let lhs = u128::from(significant).checked_mul(scale_u128)?;
+        (lhs, 1_u128, u128::from(2 * mantissa))
+    } else if magnitude <= 19 {
+        // Both factors fit u64, so the multiply narrows to a 64x64->128.
+        let unit = u128::from(POW10_U64[magnitude as usize]);
+        (
+            u128::from(significant),
+            unit,
+            u128::from(2 * mantissa) * unit,
+        )
     } else {
-        (u128::from(significant), scale_u128)
+        let unit = POW10_U128[magnitude as usize];
+        (
+            u128::from(significant),
+            unit,
+            unit * u128::from(2 * mantissa),
+        )
     };
     // Both bounds fit u128: unit < 2^74 and 2 * mantissa + 1 < 2^54.
-    let base = unit * u128::from(2 * mantissa);
     let lower_b = base - unit;
     let upper_b = base + unit;
     if shift >= 0 {
         let sh = shift.unsigned_abs();
-        if sh >= 128 || 128 - lhs.leading_zeros() + sh > 128 {
+        let overflows = if exp >= 0 {
+            sh >= 128 || 128 - lhs.leading_zeros() + sh > 128
+        } else {
+            // lhs is `significant` (fits u64).
+            sh > 64 + significant.leading_zeros()
+        };
+        if overflows {
             // The shifted value exceeds u128::MAX >= upper_b: above the
             // candidate's rounding interval, so only the next f64 up wins.
             return step_toward(significant, candidate, true);
@@ -1426,5 +1533,79 @@ mod tests {
                 "token {t:?}"
             );
         }
+    }
+
+    /// [`parse_at`] scans a token in place from a document suffix; it must
+    /// agree with the slice-based [`parse_num`] over the token reported by
+    /// `token_end`, including separators, Unicode whitespace, invalid
+    /// trailing token bytes and keyword spellings.
+    #[test]
+    fn parse_at_matches_token_slice() {
+        use crate::parser::stage1::token_end;
+
+        fn same_value(got: &Value<'_>, want: &Value<'_>) {
+            match (got, want) {
+                (Value::F64(a), Value::F64(b)) => assert_eq!(a.to_bits(), b.to_bits()),
+                _ => assert_eq!(got, want),
+            }
+        }
+
+        let numbers = [
+            "0",
+            "-0",
+            "+42",
+            "-65.613616999999977",
+            "43.420273000000009",
+            ".5",
+            "5.",
+            "1.e3",
+            "1e-7",
+            "007",
+            "18446744073709551616",
+            "0x1F",
+            "-0x8000000000000000",
+            "0x1FFFFFFFFFFFFFFFF",
+            "Infinity",
+            "-Infinity",
+            "NaN",
+            "+NaN",
+            "1a",
+            "1é",
+            "0x",
+            "0x1g",
+            "+Infinityx",
+            "+Na",
+            "1.2.3",
+        ];
+        let suffixes = ["", ",", "]", " ", "\t", "\u{a0}", "\u{2028}", "/*c*/"];
+        for num in numbers {
+            for suffix in suffixes {
+                let input = format!("{num}{suffix}");
+                let bytes = input.as_bytes();
+                let end = token_end(bytes, 0);
+                let want = parse_num(&bytes[..end], 0).map(value_from_num);
+                let got = parse_at(bytes, 0);
+                match (got, want) {
+                    (Ok(g), Ok(w)) => same_value(&g, &w),
+                    (Err(g), Err(w)) => assert_eq!(g, w, "input {input:?}"),
+                    (g, w) => panic!("input {input:?}: {g:?} vs {w:?}"),
+                }
+            }
+            // An offset into a surrounding document behaves the same.
+            let input = format!("[12, {num}, 3]");
+            let bytes = input.as_bytes();
+            let off = input.find(num).unwrap();
+            let end = token_end(bytes, off);
+            let want = parse_num(&bytes[off..end], off).map(value_from_num);
+            let got = parse_at(bytes, off);
+            match (got, want) {
+                (Ok(g), Ok(w)) => same_value(&g, &w),
+                (Err(g), Err(w)) => assert_eq!(g, w, "offset {input:?}"),
+                (g, w) => panic!("offset {input:?}: {g:?} vs {w:?}"),
+            }
+        }
+        // Slice-based [`parse_num`] keeps rejecting trailing bytes after the
+        // literal even when they are separators.
+        assert!(parse_num(b"1 ", 0).is_err());
     }
 }
