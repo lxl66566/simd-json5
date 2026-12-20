@@ -54,9 +54,9 @@ fn syntax(message: &str, offset: usize) -> Error {
 
 /// Dense handler class for each input byte at an index entry: structural and
 /// quote bytes map to 0..=6, everything else (token starts and high-bit
-/// leads) to the `u8::MAX` default. A dense table keeps the loop's dispatch
-/// to a small jump table with a direct taken branch to the token/key path.
-const BYTE_CLASS_DEFAULT: u8 = u8::MAX;
+/// leads) to class 7. Keeping every table value inside the arm range lets the
+/// dispatch use a single jump table.
+const BYTE_CLASS_DEFAULT: u8 = 7;
 const BYTE_CLASS: [u8; 256] = build_byte_class();
 
 const fn build_byte_class() -> [u8; 256] {
@@ -87,32 +87,92 @@ const fn build_byte_class() -> [u8; 256] {
 /// allocation stays in the allocator's small-chunk fast path, whereas
 /// larger fixed capacities (14) regressed citm_catalog and json5.
 pub(crate) fn build<'a>(bytes: &'a [u8], index: &[u32], spans: &[Span]) -> Result<Value<'a>> {
-    let mut root: Option<Value<'a>> = None;
-    // Typical documents nest shallower than this; one upfront allocation
-    // covers the whole walk.
-    let mut stack: Vec<Frame<'a>> = Vec::with_capacity(16);
     // Clean-span cursor: spans are ordered by opening offset and every
     // string open consumes at most the head.
     let mut spans = spans;
-
-    for &entry in index {
-        // Stage-1 entries are always valid input positions (< bytes.len());
-        // the widening cast is lossless (usize is at least 32 bits).
-        let off = entry as usize;
-        // A completed root value may only be followed by separators.
-        if root.is_some() && stack.is_empty() {
-            return Err(Error::TrailingCharacters { offset: off });
-        }
-        // SAFETY: `off` comes from the stage 1 index built over this same
-        // `bytes`: every entry is a valid input position (< bytes.len()).
-        // `build` is pub(crate) and only called by `parser::parse`, right
-        // after index construction over the same slice.
+    let Some(&first) = index.first() else {
+        return Err(Error::UnexpectedEof {
+            offset: bytes.len(),
+        });
+    };
+    // Stage-1 entries are always valid input positions (< bytes.len()); the
+    // widening cast is lossless (usize is at least 32 bits).
+    let first_off = first as usize;
+    debug_assert!(first_off < bytes.len());
+    let first_b = unsafe { *bytes.get_unchecked(first_off) };
+    // Typical documents nest shallower than this; one upfront allocation
+    // covers the whole walk.
+    let mut stack: Vec<Frame<'a>> = Vec::with_capacity(16);
+    // The root scalar cases finish immediately; containers push their first
+    // frame below and enter the nested walk.
+    match first_b {
+        b'}' => {
+            return Err(Error::UnexpectedChar {
+                byte: b'}',
+                offset: first_off,
+            });
+        },
+        b']' => {
+            return Err(Error::UnexpectedChar {
+                byte: b']',
+                offset: first_off,
+            });
+        },
+        b',' => {
+            return Err(Error::UnexpectedChar {
+                byte: b',',
+                offset: first_off,
+            });
+        },
+        b':' => {
+            return Err(Error::UnexpectedChar {
+                byte: b':',
+                offset: first_off,
+            });
+        },
+        b'"' | b'\'' => {
+            let s = parse_string_spanned(bytes, first_off, &mut spans)?;
+            return finish_root(index, 1, Value::Str(s));
+        },
+        b'[' | b'{' => {},
+        _ => {
+            let v = parse_bare_value(bytes, first_off, first_b)?;
+            return finish_root(index, 1, v);
+        },
+    }
+    if first_b == b'[' {
+        stack.push(Frame::Array {
+            items: Vec::new(),
+            after_element: false,
+        });
+    } else {
+        stack.push(Frame::Object {
+            map: Map::with_capacity(8),
+            state: ObjState::KeyOrClose,
+            pending_key: None,
+        });
+    }
+    // Pointer to the innermost frame, kept in step with `stack`: pushes
+    // refresh it after possible reallocation, pops step it back. The nested
+    // walk always runs with at least one frame on the stack, so the per-entry
+    // frame lookup never reloads the vector length or recomputes the element
+    // offset.
+    let mut top = unsafe { stack.as_mut_ptr().add(stack.len() - 1) };
+    let len = index.len();
+    let mut idx = 1_usize;
+    while idx < len {
+        // SAFETY: `idx < len` stays inside the index slice.
+        let off = index[idx] as usize;
+        idx += 1;
+        // SAFETY: `off` is a stage-1 entry over this same `bytes`.
         debug_assert!(off < bytes.len());
         let b = unsafe { *bytes.get_unchecked(off) };
         match BYTE_CLASS[b as usize] {
             0 => {
-                check_value_position(&stack, off)?;
-                if stack.len() >= MAX_DEPTH {
+                // SAFETY: `top` points at the live innermost frame.
+                check_value_position(unsafe { &*top }, off)?;
+                let depth = stack.len();
+                if depth >= MAX_DEPTH {
                     return Err(Error::DepthLimitExceeded {
                         limit: MAX_DEPTH,
                         offset: off,
@@ -122,10 +182,15 @@ pub(crate) fn build<'a>(bytes: &'a [u8], index: &[u32], spans: &[Span]) -> Resul
                     items: Vec::new(),
                     after_element: false,
                 });
+                // SAFETY: the push stored the frame at index `depth` in the
+                // (possibly reallocated) vector.
+                top = unsafe { stack.as_mut_ptr().add(depth) };
             },
             1 => {
-                check_value_position(&stack, off)?;
-                if stack.len() >= MAX_DEPTH {
+                // SAFETY: `top` points at the live innermost frame.
+                check_value_position(unsafe { &*top }, off)?;
+                let depth = stack.len();
+                if depth >= MAX_DEPTH {
                     return Err(Error::DepthLimitExceeded {
                         limit: MAX_DEPTH,
                         offset: off,
@@ -136,127 +201,161 @@ pub(crate) fn build<'a>(bytes: &'a [u8], index: &[u32], spans: &[Span]) -> Resul
                     state: ObjState::KeyOrClose,
                     pending_key: None,
                 });
+                // SAFETY: the push stored the frame at index `depth` in the
+                // (possibly reallocated) vector.
+                top = unsafe { stack.as_mut_ptr().add(depth) };
             },
             2 => {
-                if !matches!(
-                    stack.last(),
-                    Some(Frame::Object {
+                // SAFETY: `top` points at the live innermost frame.
+                match unsafe { &*top } {
+                    Frame::Object {
                         state: ObjState::KeyOrClose | ObjState::CommaOrClose,
                         ..
-                    })
-                ) {
-                    return Err(match stack.last() {
-                        Some(Frame::Object {
-                            state: ObjState::Colon,
-                            ..
-                        }) => syntax("expected ':'", off),
-                        Some(Frame::Object {
-                            state: ObjState::Value,
-                            ..
-                        }) => syntax("expected value", off),
-                        _ => Error::UnexpectedChar {
+                    } => {},
+                    Frame::Object {
+                        state: ObjState::Colon,
+                        ..
+                    } => return Err(syntax("expected ':'", off)),
+                    Frame::Object {
+                        state: ObjState::Value,
+                        ..
+                    } => return Err(syntax("expected value", off)),
+                    _ => {
+                        return Err(Error::UnexpectedChar {
                             byte: b'}',
                             offset: off,
-                        },
-                    });
-                }
-                match stack.pop() {
-                    Some(Frame::Object { map, .. }) => {
-                        deliver(&mut stack, &mut root, Value::Object(map));
+                        });
                     },
-                    _ => unreachable!("frame kind checked above"),
                 }
+                // SAFETY: the frame was just matched as an Object and is
+                // about to be removed from the vector.
+                let frame = unsafe { top.read() };
+                let depth = stack.len() - 1;
+                // SAFETY: `depth < stack.len()` and the moved-out frame's
+                // length slot is removed so it is not dropped twice.
+                unsafe { stack.set_len(depth) };
+                let Frame::Object { map, .. } = frame else {
+                    unreachable!("frame kind checked above");
+                };
+                if depth == 0 {
+                    return finish_root(index, idx, Value::Object(map));
+                }
+                // SAFETY: `depth > 0` leaves a parent frame below the popped
+                // slot; it is still inside the same allocation.
+                top = unsafe { top.sub(1) };
+                // SAFETY: `top` points at the live parent frame.
+                deliver_array_fast(unsafe { &mut *top }, Value::Object(map));
             },
             3 => {
-                if !matches!(stack.last(), Some(Frame::Array { .. })) {
-                    return Err(match stack.last() {
-                        Some(Frame::Object {
+                // SAFETY: `top` points at the live innermost frame.
+                if !matches!(unsafe { &*top }, Frame::Array { .. }) {
+                    return Err(match unsafe { &*top } {
+                        Frame::Object {
                             state: ObjState::Colon,
                             ..
-                        }) => syntax("expected ':'", off),
-                        Some(Frame::Object {
+                        } => syntax("expected ':'", off),
+                        Frame::Object {
                             state: ObjState::Value,
                             ..
-                        }) => syntax("expected value", off),
+                        } => syntax("expected value", off),
                         _ => Error::UnexpectedChar {
                             byte: b']',
                             offset: off,
                         },
                     });
                 }
-                match stack.pop() {
-                    Some(Frame::Array { items, .. }) => {
-                        deliver(&mut stack, &mut root, Value::Array(items));
+                // SAFETY: the frame was just matched as an Array and is
+                // about to be removed from the vector.
+                let frame = unsafe { top.read() };
+                let depth = stack.len() - 1;
+                // SAFETY: `depth < stack.len()` and the moved-out frame's
+                // length slot is removed so it is not dropped twice.
+                unsafe { stack.set_len(depth) };
+                let Frame::Array { items, .. } = frame else {
+                    unreachable!("frame kind checked above");
+                };
+                if depth == 0 {
+                    return finish_root(index, idx, Value::Array(items));
+                }
+                // SAFETY: `depth > 0` leaves a parent frame below the popped
+                // slot; it is still inside the same allocation.
+                top = unsafe { top.sub(1) };
+                // SAFETY: `top` points at the live parent frame.
+                deliver_array_fast(unsafe { &mut *top }, Value::Array(items));
+            },
+            4 => {
+                // SAFETY: `top` points at the live innermost frame.
+                match unsafe { &mut *top } {
+                    Frame::Array { after_element, .. } if *after_element => {
+                        *after_element = false;
                     },
-                    _ => unreachable!("frame kind checked above"),
+                    Frame::Object { state, .. } if *state == ObjState::CommaOrClose => {
+                        *state = ObjState::KeyOrClose;
+                    },
+                    Frame::Object {
+                        state: ObjState::Colon,
+                        ..
+                    } => return Err(syntax("expected ':'", off)),
+                    Frame::Object {
+                        state: ObjState::Value,
+                        ..
+                    } => return Err(syntax("expected value", off)),
+                    _ => {
+                        return Err(Error::UnexpectedChar {
+                            byte: b',',
+                            offset: off,
+                        });
+                    },
                 }
             },
-            4 => match stack.last_mut() {
-                Some(Frame::Array { after_element, .. }) if *after_element => {
-                    *after_element = false;
-                },
-                Some(Frame::Object { state, .. }) if *state == ObjState::CommaOrClose => {
-                    *state = ObjState::KeyOrClose;
-                },
-                Some(Frame::Object {
-                    state: ObjState::Colon,
-                    ..
-                }) => return Err(syntax("expected ':'", off)),
-                Some(Frame::Object {
-                    state: ObjState::Value,
-                    ..
-                }) => return Err(syntax("expected value", off)),
-                _ => {
-                    return Err(Error::UnexpectedChar {
-                        byte: b',',
-                        offset: off,
-                    })
-                },
-            },
-            5 => match stack.last_mut() {
-                Some(Frame::Object { state, .. }) if *state == ObjState::Colon => {
-                    *state = ObjState::Value;
-                },
-                _ => {
-                    return Err(Error::UnexpectedChar {
-                        byte: b':',
-                        offset: off,
-                    })
-                },
+            5 => {
+                // SAFETY: `top` points at the live innermost frame.
+                match unsafe { &mut *top } {
+                    Frame::Object { state, .. } if *state == ObjState::Colon => {
+                        *state = ObjState::Value;
+                    },
+                    _ => {
+                        return Err(Error::UnexpectedChar {
+                            byte: b':',
+                            offset: off,
+                        });
+                    },
+                }
             },
             6 => {
                 // A quoted string is a key only in key position; every other
                 // position is validated before parsing so a misplaced string
                 // reports the structural error instead of its own parse error
                 // (the serde path checks the state first too).
-                let is_key = matches!(
-                    stack.last(),
-                    Some(Frame::Object {
-                        state: ObjState::KeyOrClose,
-                        ..
-                    })
-                );
+                // SAFETY: `top` points at the live innermost frame.
+                let is_key = matches!(unsafe { &*top }, Frame::Object {
+                    state: ObjState::KeyOrClose,
+                    ..
+                });
                 if !is_key {
-                    check_value_position(&stack, off)?;
+                    // SAFETY: `top` points at the live innermost frame.
+                    check_value_position(unsafe { &*top }, off)?;
                 }
                 let s = parse_string_spanned(bytes, off, &mut spans)?;
                 if is_key {
-                    let Some(Frame::Object {
+                    // SAFETY: `is_key` matched an Object frame in
+                    // KeyOrClose state; `stack` was not touched since.
+                    let Frame::Object {
                         state, pending_key, ..
-                    }) = stack.last_mut()
+                    } = (unsafe { &mut *top })
                     else {
                         unreachable!("is_key implies an object frame");
                     };
                     *state = ObjState::Colon;
                     *pending_key = Some(s);
                 } else {
-                    deliver(&mut stack, &mut root, Value::Str(s));
+                    // SAFETY: `top` points at the live innermost frame.
+                    deliver_array_fast(unsafe { &mut *top }, Value::Str(s));
                 }
             },
-            _ => {
-                if let Some(Frame::Object {
-                    state, pending_key, ..
-                }) = stack.last_mut()
+            7 => {
+                // SAFETY: `top` points at the live innermost frame.
+                if let Frame::Object { state, .. } = unsafe { &mut *top }
                     && *state == ObjState::KeyOrClose
                 {
                     // Unquoted number keys are invalid.
@@ -264,76 +363,98 @@ pub(crate) fn build<'a>(bytes: &'a [u8], index: &[u32], spans: &[Span]) -> Resul
                         return Err(syntax("expected identifier or string key", off));
                     }
                     let key = parse_identifier_at(bytes, off)?;
+                    // SAFETY: `top` still points at the same live frame;
+                    // parsing the key does not touch `stack`.
+                    let Frame::Object {
+                        state, pending_key, ..
+                    } = (unsafe { &mut *top })
+                    else {
+                        unreachable!("key position implies an object frame");
+                    };
                     *state = ObjState::Colon;
                     *pending_key = Some(key);
                     continue;
                 }
-                check_value_position(&stack, off)?;
+                // SAFETY: `top` points at the live innermost frame.
+                check_value_position(unsafe { &*top }, off)?;
                 let v = if number::is_num_start(b) {
                     number::parse_at(bytes, off)?
-                } else if let Some(v) = keyword_value(bytes, off) {
+                } else if let Some(v) = keyword_value(bytes, off, b) {
                     v
                 } else {
                     let end = token_end(bytes, off);
                     token_value(&bytes[off..end], off)?
                 };
-                deliver_array_fast(&mut stack, &mut root, v);
+                // SAFETY: `top` points at the live innermost frame.
+                deliver_array_fast(unsafe { &mut *top }, v);
             },
+            _ => unreachable!("BYTE_CLASS maps into 0..=7"),
         }
     }
-    if !stack.is_empty() {
-        return Err(Error::UnexpectedEof {
-            offset: bytes.len(),
-        });
-    }
-    root.ok_or(Error::UnexpectedEof {
+    Err(Error::UnexpectedEof {
         offset: bytes.len(),
     })
 }
 
-/// Verify the innermost container accepts the start of a value here.
-fn check_value_position(stack: &[Frame<'_>], off: usize) -> Result<()> {
-    match stack.last() {
-        None
-        | Some(
-            Frame::Array {
-                after_element: false,
-                ..
-            }
-            | Frame::Object {
-                state: ObjState::Value,
-                ..
-            },
-        ) => Ok(()),
-        Some(Frame::Array { .. }) => Err(syntax("expected ',' or ']'", off)),
-        Some(Frame::Object {
-            state: ObjState::KeyOrClose,
-            ..
-        }) => Err(syntax("expected identifier or string key", off)),
-        Some(Frame::Object {
-            state: ObjState::Colon,
-            ..
-        }) => Err(syntax("expected ':'", off)),
-        Some(Frame::Object {
-            state: ObjState::CommaOrClose,
-            ..
-        }) => Err(syntax("expected ',' or '}'", off)),
+/// Finish a top-level value: only separators may follow, so any further
+/// index entry is a trailing-character error at its offset.
+fn finish_root<'a>(index: &[u32], next: usize, value: Value<'a>) -> Result<Value<'a>> {
+    if let Some(&entry) = index.get(next) {
+        return Err(Error::TrailingCharacters {
+            offset: entry as usize,
+        });
+    }
+    Ok(value)
+}
+
+/// Parse the bare-token value starting at `off` with first byte `b`.
+#[inline]
+fn parse_bare_value(bytes: &[u8], off: usize, b: u8) -> Result<Value<'static>> {
+    if number::is_num_start(b) {
+        number::parse_at(bytes, off)
+    } else if let Some(v) = keyword_value(bytes, off, b) {
+        Ok(v)
+    } else {
+        let end = token_end(bytes, off);
+        token_value(&bytes[off..end], off)
     }
 }
 
-/// Attach a completed value to its parent, or to the root slot.
-fn deliver<'a>(stack: &mut Vec<Frame<'a>>, root: &mut Option<Value<'a>>, v: Value<'a>) {
-    match stack.last_mut() {
-        None => *root = Some(v),
-        Some(Frame::Array {
-            items,
-            after_element,
-        }) => push_array_item(items, after_element, v),
-        Some(Frame::Object {
+/// Verify the innermost container accepts the start of a value here.
+fn check_value_position(top: &Frame<'_>, off: usize) -> Result<()> {
+    match top {
+        Frame::Array {
+            after_element: false,
+            ..
+        }
+        | Frame::Object {
+            state: ObjState::Value,
+            ..
+        } => Ok(()),
+        Frame::Array { .. } => Err(syntax("expected ',' or ']'", off)),
+        Frame::Object {
+            state: ObjState::KeyOrClose,
+            ..
+        } => Err(syntax("expected identifier or string key", off)),
+        Frame::Object {
+            state: ObjState::Colon,
+            ..
+        } => Err(syntax("expected ':'", off)),
+        Frame::Object {
+            state: ObjState::CommaOrClose,
+            ..
+        } => Err(syntax("expected ',' or '}'", off)),
+    }
+}
+
+/// Attach a value to an object parent frame.
+fn deliver_object<'a>(top: &mut Frame<'a>, v: Value<'a>) {
+    match top {
+        Frame::Object {
             map,
             state,
             pending_key,
-        }) => {
+        } => {
             let key = pending_key
                 .take()
                 .expect("member value without a pending key");
@@ -341,23 +462,24 @@ fn deliver<'a>(stack: &mut Vec<Frame<'a>>, root: &mut Option<Value<'a>>, v: Valu
             map.insert(key, v);
             *state = ObjState::CommaOrClose;
         },
+        Frame::Array { .. } => unreachable!("array deliveries are handled inline"),
     }
 }
 
 /// Attach a value at a call site whose parent is usually an array: the frame
-/// check and array push are inlined while object/root delivery falls back to
-/// [`deliver`].
+/// check and array push are inlined while object delivery falls back to
+/// [`deliver_object`].
 #[inline]
-fn deliver_array_fast<'a>(stack: &mut Vec<Frame<'a>>, root: &mut Option<Value<'a>>, v: Value<'a>) {
-    if let Some(Frame::Array {
+fn deliver_array_fast<'a>(top: &mut Frame<'a>, v: Value<'a>) {
+    if let Frame::Array {
         items,
         after_element,
-    }) = stack.last_mut()
+    } = top
     {
         push_array_item(items, after_element, v);
         return;
     }
-    deliver(stack, root, v);
+    deliver_object(top, v);
 }
 
 /// Append one array element. The first push on an empty array otherwise goes
@@ -391,14 +513,29 @@ fn push_array_item<'a>(items: &mut Vec<Value<'a>>, after_element: &mut bool, v: 
 /// entry offset, skipping the token_end scan and slice. `None` for anything
 /// else (numbers, longer or shorter misspellings), which falls back to
 /// [`token_value`] for the exact canonical behavior.
-fn keyword_value(bytes: &[u8], off: usize) -> Option<Value<'static>> {
-    let (kw, v): (&[u8], Value<'_>) = match bytes[off] {
-        b't' => (b"true", Value::Bool(true)),
-        b'f' => (b"false", Value::Bool(false)),
-        b'n' => (b"null", Value::Null),
+fn keyword_value(bytes: &[u8], off: usize, first: u8) -> Option<Value<'static>> {
+    const TRUE: u32 = u32::from_le_bytes(*b"true");
+    const NULL: u32 = u32::from_le_bytes(*b"null");
+    const FALS: u32 = u32::from_le_bytes(*b"fals");
+    let (len, expected) = match first {
+        b't' => (4, TRUE),
+        b'n' => (4, NULL),
+        b'f' => (5, FALS),
         _ => return None,
     };
-    let end = off + kw.len();
+    // The caller read `first` at `off`, so `off < bytes.len()`.
+    if bytes.len() - off < 4 {
+        return None;
+    }
+    // SAFETY: `off + 4 <= bytes.len()`.
+    let head = u32::from_le(unsafe { bytes.as_ptr().add(off).cast::<u32>().read_unaligned() });
+    if head != expected {
+        return None;
+    }
+    let end = off + len;
+    if len == 5 && bytes.get(off + 4) != Some(&b'e') {
+        return None;
+    }
     // A keyword must be the whole token: a following token byte (ASCII class
     // or any high byte) means a longer run like `truex` and takes the slow
     // path, which reports it exactly as before.
@@ -407,11 +544,11 @@ fn keyword_value(bytes: &[u8], off: usize) -> Option<Value<'static>> {
         Some(&b) if b < 0x80 => CLASSES[b as usize] & class::TOKEN == 0,
         Some(_) => false,
     };
-    if whole && bytes.get(off..end) == Some(kw) {
-        Some(v)
-    } else {
-        None
-    }
+    whole.then_some(match first {
+        b't' => Value::Bool(true),
+        b'f' => Value::Bool(false),
+        _ => Value::Null,
+    })
 }
 
 /// Interpret a bare token in value position.
@@ -637,8 +774,17 @@ fn find_interest(bytes: &[u8], from: usize, quote: u8) -> Option<usize> {
     const fn interest_mask(w: u64, q: u64) -> u64 {
         has_zero(w ^ q) | has_zero(w ^ BS) | (w.wrapping_sub(CONTROL_MAX) & !w & HIBITS)
     }
-    let q = ONES * u64::from(quote);
+    // Consecutive escapes and the closing quote hit on the current byte
+    // often enough to answer before the SWAR word scan.
     let mut i = from;
+    if i < bytes.len() {
+        // SAFETY: `i < bytes.len()`.
+        let b = unsafe { *bytes.get_unchecked(i) };
+        if b == b'\\' || b == quote {
+            return Some(i);
+        }
+    }
+    let q = ONES * u64::from(quote);
     while i + 16 <= bytes.len() {
         // `from_le` pins the word order, so trailing_zeros/8 is the first
         // matching byte regardless of the host endianness. The loop bound
@@ -874,7 +1020,9 @@ impl<'a> Unescape<'a> {
 
     #[cold]
     fn materialize(&mut self, upto: usize) {
-        let prefix = &self.bytes[self.start..upto];
+        // SAFETY: `start` is the content start and `upto` an escape offset
+        // reached after it, both inside `bytes`.
+        let prefix = unsafe { self.bytes.get_unchecked(self.start..upto) };
         // Doubling the prefix plus headroom for a typical tail avoids
         // regrowing escaped strings whose first escape comes early; the
         // headroom sits just under the next small allocator chunk size.
@@ -928,8 +1076,9 @@ impl<'a> Unescape<'a> {
         // escape-free strings keep the borrowed fast path and never touch
         // the owned buffer here.
         if b > a && self.owned {
-            let bytes = self.bytes;
-            self.out.extend_from_slice(&bytes[a..b]);
+            // SAFETY: `a..b` is a scanned raw segment inside `bytes`.
+            let raw = unsafe { self.bytes.get_unchecked(a..b) };
+            self.out.extend_from_slice(raw);
         }
     }
 
@@ -999,6 +1148,35 @@ mod tests {
         assert_eq!(m.len(), 2);
         assert_eq!(m.get_index(0).unwrap().0.as_str(), "a");
         assert_eq!(m.get("b"), Some(&Value::U64(2)));
+    }
+
+    /// Keyword matching compares the exact literal and requires the whole
+    /// token; prefixes, suffixes and extended runs fall back to the error
+    /// path.
+    #[test]
+    fn keywords_match_exact_tokens_only() {
+        assert_eq!(ok("false"), Value::Bool(false));
+        assert_eq!(ok("null"), Value::Null);
+        for bad in [
+            "tru",
+            "fals",
+            "nul",
+            "truex",
+            "false1",
+            "null_",
+            "true\u{e9}",
+        ] {
+            assert_eq!(err(bad), syn("unknown literal", 0), "{bad}");
+        }
+    }
+
+    #[test]
+    fn root_containers_finish_and_reject_trailing_entries() {
+        assert_eq!(ok("[]"), Value::Array(Vec::new()));
+        assert_eq!(ok("{}").as_object().unwrap().len(), 0);
+        assert_eq!(ok("[{}]").as_array().unwrap().len(), 1);
+        assert_eq!(err("[1] 2"), Error::TrailingCharacters { offset: 4 });
+        assert_eq!(err("{} ,"), Error::TrailingCharacters { offset: 3 });
     }
 
     #[test]
