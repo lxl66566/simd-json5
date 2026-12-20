@@ -509,7 +509,7 @@ impl VecSink {
 
     /// Escape a dirty string that needs the exact-size reservation or the
     /// SWAR tail path. The opening quote and `prefix` clean bytes were already
-    /// speculatively written at the cursor by `try_copy_clean`.
+    /// speculatively written at the cursor by the caller.
     #[cold]
     fn write_dirty(&mut self, bytes: &[u8], prefix: usize) {
         let len = bytes.len();
@@ -735,10 +735,17 @@ impl VecSink {
         let len = bytes.len();
         // SAFETY: the caller reserved room for the clean write and the dirty
         // helper overwrites from the cursor onwards.
-        let prefix = unsafe { try_copy_clean(self.ptr, bytes, self.clean) };
+        let prefix = unsafe {
+            *self.ptr = b'"';
+            try_copy_clean(self.ptr.add(1), bytes, self.clean)
+        };
         if prefix == CLEAN_STRING {
-            // SAFETY: `try_copy_clean` initialized the quoted string.
-            self.ptr = unsafe { self.ptr.add(len + 2) };
+            // SAFETY: `try_copy_clean` initialized the string bytes; the
+            // reserved byte after them holds the closing quote.
+            unsafe {
+                *self.ptr.add(len + 1) = b'"';
+                self.ptr = self.ptr.add(len + 2);
+            }
             return;
         }
         self.write_dirty_dispatch(bytes, prefix);
@@ -754,10 +761,11 @@ impl VecSink {
         // SAFETY: the reservation covers the separator, the clean string and
         // the tail slack; the dirty helper overwrites from the quote onwards.
         unsafe {
-            *p = sep;
+            p.cast::<[u8; 2]>().write_unaligned([sep, b'"']);
             let quote = p.add(1);
-            let prefix = try_copy_clean(quote, bytes, self.clean);
+            let prefix = try_copy_clean(p.add(2), bytes, self.clean);
             if prefix == CLEAN_STRING {
+                *quote.add(len + 1) = b'"';
                 self.ptr = quote.add(len + 2);
             } else {
                 self.ptr = quote;
@@ -774,12 +782,19 @@ impl VecSink {
         // SAFETY: the caller reserved room for the clean write below; the
         // dirty helper overwrites from the cursor and leaves enough slack for
         // the `:` separator.
-        let prefix = unsafe { try_copy_clean(self.ptr, bytes, self.clean) };
+        let prefix = unsafe {
+            *self.ptr = b'"';
+            try_copy_clean(self.ptr.add(1), bytes, self.clean)
+        };
         if prefix == CLEAN_STRING {
-            // SAFETY: `try_copy_clean` initialized the quoted key, and the
-            // reserved byte after it holds the separator.
+            // SAFETY: `try_copy_clean` initialized the key bytes; the reserved
+            // bytes after them hold the closing quote and the `:` separator as
+            // one unaligned word.
             unsafe {
-                *self.ptr.add(len + 2) = b':';
+                self.ptr
+                    .add(len + 1)
+                    .cast::<[u8; 2]>()
+                    .write_unaligned(*b"\":");
                 self.ptr = self.ptr.add(len + 3);
             }
             return;
@@ -803,11 +818,16 @@ impl VecSink {
         // its `:` plus the tail slack; the dirty helper overwrites from the
         // quote onwards and leaves enough slack for the `:`.
         unsafe {
-            *p = sep;
+            p.cast::<[u8; 2]>().write_unaligned([sep, b'"']);
             let quote = p.add(1);
-            let prefix = try_copy_clean(quote, bytes, self.clean);
+            let prefix = try_copy_clean(p.add(2), bytes, self.clean);
             if prefix == CLEAN_STRING {
-                *quote.add(len + 2) = b':';
+                // The closing quote and `:` are adjacent in the reserved
+                // slack; write both with one unaligned word store.
+                quote
+                    .add(len + 1)
+                    .cast::<[u8; 2]>()
+                    .write_unaligned(*b"\":");
                 self.ptr = quote.add(len + 3);
             } else {
                 self.ptr = quote;
@@ -1509,36 +1529,30 @@ impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
     }
 }
 
-/// Copy `bytes` to `dst` as a quoted string when it needs no escaping.
+/// Copy `bytes` to `out` raw when they need no escaping.
 ///
-/// Returns [`CLEAN_STRING`] with the opening quote, raw bytes and closing quote
-/// written. Otherwise returns the number of clean prefix bytes written after
-/// the opening quote, and the caller continues escaping from there. Dirty
-/// speculative bytes written past the prefix are overwritten by the escape
-/// writer, which never shrinks the output.
+/// Returns [`CLEAN_STRING`] with the raw bytes written; the caller writes the
+/// quotes and any separator around them. Otherwise returns the number of
+/// clean prefix bytes written and the caller continues escaping from there.
+/// Dirty speculative bytes written past the prefix are overwritten by the
+/// escape writer, which never shrinks the output.
 ///
 /// # Safety
 ///
-/// `dst` must have room for `bytes.len() + 9` bytes (the padded short word
-/// plus the opening quote).
+/// `out` must have room for `bytes.len().max(8)` bytes (the padded short
+/// word).
 #[inline(always)]
-unsafe fn try_copy_clean(dst: *mut u8, bytes: &[u8], simd_clean: CleanFn) -> usize {
+unsafe fn try_copy_clean(out: *mut u8, bytes: &[u8], simd_clean: CleanFn) -> usize {
     // SAFETY: the caller reserves room for every store below.
     unsafe {
         let len = bytes.len();
-        *dst = b'"';
-        let out = dst.add(1);
-        let clean = if len < 8 {
+        if len < 8 {
             copy_clean_short(out, bytes)
         } else if len < SIMD_CLEAN_MIN {
             copy_clean_mid(out, bytes)
         } else {
             simd_clean(out, bytes)
-        };
-        if clean == CLEAN_STRING {
-            *out.add(len) = b'"';
         }
-        clean
     }
 }
 
@@ -1680,9 +1694,9 @@ fn select_clean_kernel(level: Level) -> CleanFn {
     copy_clean_swar
 }
 
-/// SIMD clean scan and copy over native-width chunks, then 16-byte chunks and
-/// one overlapping final 16-byte chunk. `bytes` must be at least 16 bytes
-/// long.
+/// SIMD clean scan and copy over native-width chunks and one overlapping
+/// native-width tail chunk, or over 16-byte chunks when the slice is shorter
+/// than one native chunk. `bytes` must be at least 16 bytes long.
 ///
 /// # Safety
 ///
@@ -1691,48 +1705,64 @@ fn select_clean_kernel(level: Level) -> CleanFn {
 unsafe fn copy_clean_simd<S: Simd>(simd: S, out: *mut u8, bytes: &[u8]) -> usize {
     let len = bytes.len();
     let width = <S::u8s as SimdBase<S>>::LEN;
-    let ctrl = <S::u8s as SimdBase<S>>::splat(simd, 0x20);
-    let quote = <S::u8s as SimdBase<S>>::splat(simd, b'"');
-    let backslash = <S::u8s as SimdBase<S>>::splat(simd, b'\\');
-    let mut i = 0;
-    let mut remaining = len;
     // SAFETY: every slice load and store stays inside the caller's bounds.
     unsafe {
-        while remaining >= width {
-            let v = <S::u8s as SimdBase<S>>::from_slice(simd, bytes.get_unchecked(i..i + width));
-            let mask = (v.simd_lt(ctrl) | v.simd_eq(quote) | v.simd_eq(backslash)).to_bitmask();
-            let chunk = *v;
-            ptr::copy_nonoverlapping(chunk.as_ref().as_ptr(), out.add(i), width);
-            if mask != 0 {
-                return i + mask.trailing_zeros() as usize;
+        if len >= width {
+            let ctrl = <S::u8s as SimdBase<S>>::splat(simd, 0x20);
+            let quote = <S::u8s as SimdBase<S>>::splat(simd, b'"');
+            let backslash = <S::u8s as SimdBase<S>>::splat(simd, b'\\');
+            let mut i = 0;
+            while len - i >= width {
+                let v =
+                    <S::u8s as SimdBase<S>>::from_slice(simd, bytes.get_unchecked(i..i + width));
+                let mask = (v.simd_lt(ctrl) | v.simd_eq(quote) | v.simd_eq(backslash)).to_bitmask();
+                let chunk = *v;
+                ptr::copy_nonoverlapping(chunk.as_ref().as_ptr(), out.add(i), width);
+                if mask != 0 {
+                    return i + mask.trailing_zeros() as usize;
+                }
+                i += width;
             }
-            i += width;
-            remaining -= width;
-        }
-        let ctrl16 = simd.splat_u8x16(0x20);
-        let quote16 = simd.splat_u8x16(b'"');
-        let backslash16 = simd.splat_u8x16(b'\\');
-        while remaining >= 16 {
-            let v = u8x16::from_slice(simd, bytes.get_unchecked(i..i + 16));
-            let mask =
-                (v.simd_lt(ctrl16) | v.simd_eq(quote16) | v.simd_eq(backslash16)).to_bitmask();
-            let chunk: [u8; 16] = v.into();
-            ptr::copy_nonoverlapping(chunk.as_ptr(), out.add(i), 16);
-            if mask != 0 {
-                return i + mask.trailing_zeros() as usize;
+            if i < len {
+                // Bytes before `i` are already known clean, so an overlapping
+                // full-width tail can only flag a byte from `i` onwards.
+                let start = len - width;
+                let v = <S::u8s as SimdBase<S>>::from_slice(simd, bytes.get_unchecked(start..len));
+                let mask = (v.simd_lt(ctrl) | v.simd_eq(quote) | v.simd_eq(backslash)).to_bitmask();
+                let chunk = *v;
+                ptr::copy_nonoverlapping(chunk.as_ref().as_ptr(), out.add(start), width);
+                if mask != 0 {
+                    return start + mask.trailing_zeros() as usize;
+                }
             }
-            i += 16;
-            remaining -= 16;
-        }
-        if i < len {
-            let start = len - 16;
-            let v = u8x16::from_slice(simd, bytes.get_unchecked(start..len));
-            let mask =
-                (v.simd_lt(ctrl16) | v.simd_eq(quote16) | v.simd_eq(backslash16)).to_bitmask();
-            let chunk: [u8; 16] = v.into();
-            ptr::copy_nonoverlapping(chunk.as_ptr(), out.add(start), 16);
-            if mask != 0 {
-                return start + mask.trailing_zeros() as usize;
+        } else {
+            // Shorter than one native chunk: scan in 16-byte chunks first,
+            // then one overlapping final 16-byte chunk.
+            let ctrl16 = simd.splat_u8x16(0x20);
+            let quote16 = simd.splat_u8x16(b'"');
+            let backslash16 = simd.splat_u8x16(b'\\');
+            let mut i = 0;
+            while len - i >= 16 {
+                let v = u8x16::from_slice(simd, bytes.get_unchecked(i..i + 16));
+                let mask =
+                    (v.simd_lt(ctrl16) | v.simd_eq(quote16) | v.simd_eq(backslash16)).to_bitmask();
+                let chunk: [u8; 16] = v.into();
+                ptr::copy_nonoverlapping(chunk.as_ptr(), out.add(i), 16);
+                if mask != 0 {
+                    return i + mask.trailing_zeros() as usize;
+                }
+                i += 16;
+            }
+            if i < len {
+                let start = len - 16;
+                let v = u8x16::from_slice(simd, bytes.get_unchecked(start..len));
+                let mask =
+                    (v.simd_lt(ctrl16) | v.simd_eq(quote16) | v.simd_eq(backslash16)).to_bitmask();
+                let chunk: [u8; 16] = v.into();
+                ptr::copy_nonoverlapping(chunk.as_ptr(), out.add(start), 16);
+                if mask != 0 {
+                    return start + mask.trailing_zeros() as usize;
+                }
             }
         }
     }
