@@ -14,6 +14,43 @@ fn object(pairs: impl IntoIterator<Item = (&'static str, Value<'static>)>) -> Va
     )
 }
 
+/// Object keys go through the same quoted-string escaping as string values,
+/// including the compact key-plus-separator fast path, in both layouts.
+#[test]
+fn object_keys_match_serde_json() {
+    let keys = ["plain", "a\"b", "x\ny", "back\\slash", "ctrl\u{1}"];
+    for key in keys {
+        let value = Value::Object(
+            [
+                (Str::Dynamic(key.to_owned()), Value::I64(1)),
+                (Str::Static("tail"), Value::I64(2)),
+            ]
+            .into_iter()
+            .collect::<Map<'_>>(),
+        );
+        let mut expected = serde_json::Map::new();
+        expected.insert(key.to_owned(), serde_json::Value::from(1));
+        expected.insert("tail".into(), serde_json::Value::from(2));
+        let expected = serde_json::Value::Object(expected);
+        assert_eq!(to_string(&value), serde_json::to_string(&expected).unwrap());
+        assert_eq!(
+            to_string_pretty(&value),
+            serde_json::to_string_pretty(&expected).unwrap()
+        );
+    }
+    for long in ["x".repeat(70), "é".repeat(40)] {
+        let value = Value::Object(
+            [(Str::Dynamic(long.clone()), Value::I64(1))]
+                .into_iter()
+                .collect::<Map<'_>>(),
+        );
+        let mut expected = serde_json::Map::new();
+        expected.insert(long.clone(), serde_json::Value::from(1));
+        let expected = serde_json::Value::Object(expected);
+        assert_eq!(to_string(&value), serde_json::to_string(&expected).unwrap());
+    }
+}
+
 #[test]
 fn scalars() {
     assert_eq!(to_string(&Value::Null), "null");
