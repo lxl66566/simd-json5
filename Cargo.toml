@@ -42,7 +42,7 @@ serde_json    = { version = "1.0.154", features = ["float_roundtrip", "preserve_
 serde_json5   = "0.2.1"
 simd-json     = "0.19.0"
 sonic-rs      = "0.5.10"
-tourbillon    = "0.4.1"
+tourbillon    = "0.5.0"
 
 [features]
 default = ["serde"]

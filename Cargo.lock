@@ -760,9 +760,9 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tourbillon"
-version = "0.4.1"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "78848968fc351a55ba156f59a42c3253dfc7b2dd263ffb757322343900494ee5"
+checksum = "bdbb3d66375bf28a7c767307f19308ee16b58e5a7402cfdc14a45432c0409ac4"
 dependencies = [
  "lexopt",
  "libc",
@@ -775,13 +775,13 @@ dependencies = [
 
 [[package]]
 name = "tourbillon-macros"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e1c92bffd9eb9bdff958111a2e7720cef0450ebd82b2bd32ebf5dabf699b5e0"
+checksum = "b7462d72088f98e7dec0a8619204d6ff6c9acab9a0c5b4a04cdc9d554d78fc6c"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.9",
 ]
 
 [[package]]
